@@ -75,6 +75,9 @@
     "pyright": "",
 
     "cargo": "",
+    "rustc": "",
+    "clippy": "",
+    "rustfmt": "",
     "rust-analyzer": "",
 
     "obsidian": {
