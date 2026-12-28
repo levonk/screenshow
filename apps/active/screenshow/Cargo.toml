@@ -1,0 +1,19 @@
+[package]
+name = "screenshow"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform multi-monitor fullscreen slideshow (images; video/docs planned)"
+
+[dependencies]
+winit = "0.30"
+softbuffer = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff", "webp"] }
+clap = { version = "4", features = ["derive"] }
+rand = "0.8"
+anyhow = "1"
+fastrand = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 2
