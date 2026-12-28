@@ -1,0 +1,131 @@
+{
+
+  "packages": {
+    // Insert your packages here
+        "devbox": "",
+
+    "bash": "",
+    "zsh": "",
+    "direnv": "",
+    "eza": "",
+    "shellcheck": "",
+    "shfmt": "",
+    "bats": "",
+    "bat": "",
+
+    "git": "",
+    "gh": "",
+    "glab": "",
+    "jujutsu": "",
+    "prek": "",
+    "git-secrets": "",
+    "git-imerge": "",
+    "github:kunchenguid/treehouse": "",
+
+    "gnupg": "",
+    "pass": "",
+
+    "act": "",
+    "just": "",
+
+    "jq": "",
+    "yq": "",
+    "yq-go": "",
+    "jo": "",
+    "sd": "",
+    "gnused": "",
+    "python3": "",
+
+    "ast-grep": "",
+    "comby": {
+      "version": "",
+      "excluded_platforms": ["x86_64-darwin", "aarch64-darwin"]
+    },
+    "src-cli": "",
+    "universal-ctags": "",
+    "github:tobi/qmd": {
+      "version": "",
+      "excluded_platforms": ["x86_64-darwin"]
+    },
+
+    "ripgrep": "",
+    "fd": "",
+    "fzf": "",
+    "skim": "",
+    "tree-sitter": "",
+    "plocate": {
+      "version": "",
+      "platforms": ["x86_64-linux", "aarch64-linux"]
+    },
+    "doublecmd": {
+      "version": "",
+      "platforms": ["x86_64-linux", "aarch64-linux"]
+    },
+
+    "copier": "",
+    "jinja2-cli": "",
+
+    "quilt": "",
+    "guilt": "",
+    "difftastic": "",
+    "delta": "",
+
+    "typescript-language-server": "",
+
+    "pyright": "",
+
+    "cargo": "",
+    "rust-analyzer": "",
+
+    "obsidian": {
+      "version": "",
+      "excluded_platforms": ["x86_64-darwin"]
+    },
+    "rtk": "",
+    "github:modem-dev/hunk": {
+      "version": "",
+      "excluded_platforms": ["x86_64-darwin"]
+    },
+    "github:levonk/tkr": "",
+    "github:levonk/levonk-packages#devbox-rtk-nodejs-pnpm-force": "",
+    "github:levonk/levonk-packages#devbox-rtk-python-uv-force": "",
+    "github:levonk/levonk-packages#bundle-rtk-core": "",
+    "github:levonk/levonk-packages#bundle-rtk-cloud": "",
+    "github:levonk/levonk-packages#prefer-nub-from-pnpm": "",
+    "github:levonk/levonk-packages#force-nub-from-npm": "",
+    "github:levonk/levonk-packages#force-nub-from-yarn": "",
+    "github:levonk/levonk-packages#force-nub-from-bun": "",
+    "github:levonk/smartfo": "",
+    "github:ogulcancelik/herdr": "",
+
+  },
+  "shell": {
+    "init_hook": [
+      // Insert your init commands here
+            "echo '🔧 Welcome to the Boilerplate Shared Partials development shell!'",
+      "echo '📁 Shared templates location: $(pwd)'",
+    ]
+  },
+  "scripts": {
+        "bootstrap": "just bootstrap-internal",
+    "prime": "just prime-internal",
+    "doctor": "just doctor-internal",
+    "clean": "just clean-internal",
+    "build": "just build-internal",
+    "lint": "just lint-internal",
+    "test": "just test-internal",
+    "dev": "just dev-internal",
+    "release": "just release-internal",
+    "deploy": "just deploy-internal",
+    "doc-search": "just doc-search-internal",
+    "tasks": "just tasks-internal",
+    "task-ready": "just task-ready-internal",
+    "task-start": "just task-start-internal",
+  },
+    "hooks": {
+    "on_create": [
+      "just bootstrap-internal"
+    ]
+  },
+
+}

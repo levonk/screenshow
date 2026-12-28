@@ -1,0 +1,70 @@
+{
+  "name": "screenshow",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A pnpm-based monorepo with Nx",
+  "scripts": {
+    "build": "nx run-many -t build",
+    "dev": "nx run-many -t dev",
+    "lint": "nx run-many -t lint",
+    "lint:fix": "nx run-many -t lint:fix",
+    "test": "nx run-many -t test",
+    "test:unit": "nx run-many -t test:unit",
+    "test:integration": "nx run-many -t test:integration",
+    "test:e2e": "nx run-many -t test:e2e",
+    "test:coverage": "nx run-many -t test:coverage",
+    "clean": "nx run-many -t clean",
+    "clean:hard": "nx run-many -t clean:hard",
+    "typecheck": "nx run-many -t typecheck",
+    "format": "prettier --write \"**/*.{ts,tsx,js,jsx,json,md,css}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,jsx,json,md,css}\"",
+    "prepare": "husky install",
+    "changeset": "changeset",
+    "version-packages": "changeset version",
+    "release": "nx run-many -t build && changeset publish"
+  },
+  "devDependencies": {
+        "@changesets/cli": "catalog:",
+    "@nx/eslint": "catalog:",
+    "@nx/js": "catalog:",
+    "@nx/next": "catalog:",
+    "@total-typescript/shoehorn": "catalog:",
+    "@typescript-eslint/eslint-plugin": "catalog:",
+    "@typescript-eslint/parser": "catalog:",
+    "eslint": "catalog:",
+    "eslint-config-prettier": "catalog:",
+    "eslint-plugin-import": "catalog:",
+    "husky": "catalog:",
+    "lint-staged": "catalog:",
+    "nx": "catalog:",
+    "prettier": "catalog:",
+    "typescript": "catalog:",
+
+    "only-allow": "catalog:"
+  },
+    "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": ">=26.0.0"
+    },
+    "packageManager": {
+      "name": "pnpm",
+      "version": ">=12.4.2"
+    }
+  },
+  "engines": {
+    "node": ">=26.0.0",
+    "pnpm": ">=12.4.2"
+  },
+  "packageManager": "pnpm@12.4.2",
+
+  "lint-staged": {
+    "*.{js,jsx,ts,tsx}": [
+      "eslint --fix",
+      "prettier --write"
+    ],
+    "*.{json,md,css}": [
+      "prettier --write"
+    ]
+  }
+}

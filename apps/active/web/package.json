@@ -1,0 +1,53 @@
+{
+  "name": "web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Web application",
+  "dependencies": {
+    "next": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "@screenshow/ui": "workspace:*"
+  },
+  "devDependencies": {
+        "@eslint/js": "catalog:",
+    "@types/node": "catalog:",
+    "@typescript-eslint/eslint-plugin": "catalog:",
+    "@typescript-eslint/parser": "catalog:",
+    "eslint": "catalog:",
+    "prettier": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+
+        "@tailwindcss/postcss": "catalog:",
+    "@testing-library/jest-dom": "catalog:",
+    "@testing-library/react": "catalog:",
+    "@testing-library/user-event": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "autoprefixer": "catalog:",
+    "eslint-config-next": "catalog:",
+    "jsdom": "catalog:",
+    "postcss": "catalog:",
+    "tailwindcss": "catalog:",
+
+    "only-allow": "catalog:"
+  },
+    "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": ">=26.0.0"
+    },
+    "packageManager": {
+      "name": "pnpm",
+      "version": ">=12.4.2"
+    }
+  },
+  "engines": {
+    "node": ">=26.0.0",
+    "pnpm": ">=12.4.2"
+  },
+  "packageManager": "pnpm@12.4.2",
+
+  "modeline": "/* vim: set ft=json: */"
+}
