@@ -38,6 +38,25 @@ screenshow ~/Pictures --no-shuffle
 
 Build with `cargo build --release` or `nx run screenshow:build`.
 
+### Cross-compiling for Windows from macOS
+
+One-time setup:
+
+```bash
+brew install rustup mingw-w64
+rustup target add --toolchain <your-toolchain> x86_64-pc-windows-gnu
+```
+
+Build and deploy:
+
+```bash
+cd apps/active/screenshow
+export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+rustup run <your-toolchain> cargo build --release --target x86_64-pc-windows-gnu
+scp target/x86_64-pc-windows-gnu/release/screenshow.exe dtop202311-lan:screenshow.exe
+```
+
 ## Quick Start
 
 This is a pnpm-based monorepo powered by Nx for build orchestration, caching, and task running.
