@@ -17,6 +17,18 @@ that launches a borderless fullscreen slideshow on every connected monitor.
 - Passive input: keyboard and mouse stay usable in other applications
 - `Escape` quits the entire slideshow; `q` closes only the focused screen
   (freeing that monitor for other use); closing a window also frees its screen
+- `Space` skips to the next image on the focused screen
+- **Right-click context menu** on any screen: next image, pause/resume,
+  per-screen speed (2× faster/slower, presets from 2s to 5min), per-image
+  frequency weights (show more/less often — persisted across runs in
+  `%APPDATA%/screenshow/prefs.json`), "never show again" blacklist
+  (also persisted), fit/fill modes, reveal in file manager, copy image path,
+  rescan folders, minimize/close this screen, quit
+- **Monitor power-cycle recovery**: screens are regular fullscreen windows
+  (never always-on-top, so you can raise other windows above them), but when
+  the monitor set changes — power off/on, reconnect — every screen is
+  re-asserted as borderless fullscreen, raised once in z-order without
+  stealing focus, unminimized, and reconnected monitors get new windows
 - Staggered per-screen timing so screens do not flip in lockstep
 - Supported formats: PNG, JPEG, GIF, BMP, ICO, TIFF, WebP
   (video and document support planned)

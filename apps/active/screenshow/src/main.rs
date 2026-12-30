@@ -7,22 +7,28 @@
 //! Input is passive: the app never grabs the keyboard or mouse, so you can
 //! keep using other applications. Escape quits the whole slideshow; `q` (or
 //! Ctrl+W) closes only the focused screen so that monitor can be reused.
+//!
+//! Right-click any screen for a context menu: next image, pause, per-screen
+//! speed, per-image frequency weights and blacklisting (persisted across
+//! runs), fit/fill modes, reveal in file manager, copy path, minimize/close
+//! the screen, or quit.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use muda::{ContextMenu, MenuItem, PredefinedMenuItem, Submenu};
 use rand::seq::SliceRandom;
+use serde::{Deserialize, Serialize};
 use softbuffer::{Context as SoftContext, Surface};
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
 use winit::keyboard::{Key, NamedKey};
-use winit::event_loop::OwnedDisplayHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 const IMAGE_EXTS: &[&str] = &[
@@ -37,7 +43,9 @@ const IMAGE_EXTS: &[&str] = &[
                   Images are scaled (upscaled if needed) to fill each screen with black\n\
                   letterbox borders, and no two screens ever show the same image at the\n\
                   same time. Escape quits everything; q or Ctrl+W closes only the\n\
-                  focused screen. Keyboard and mouse remain usable in other apps."
+                  focused screen. Right-click a screen for options (speed, frequency\n\
+                  weights, blacklist, fit modes, and more). Keyboard and mouse remain\n\
+                  usable in other apps."
 )]
 struct Cli {
     /// Folders of images forming the shared pool used on every screen.
@@ -46,7 +54,7 @@ struct Cli {
     folders: Vec<PathBuf>,
 
     /// Named folder groups, one per screen in round-robin order.
-    /// Format: --group "name=path" or --group "name=path1,path2" (repeatable).
+    /// Format: --groups "name=path" or --groups "name=path1,path2" (repeatable).
     /// Screens beyond the number of groups reuse groups cyclically.
     #[arg(long, value_name = "NAME=PATH[,PATH...]")]
     groups: Vec<String>,
@@ -55,7 +63,7 @@ struct Cli {
     #[arg(long, short, default_value_t = 10.0)]
     interval: f64,
 
-    /// Disable shuffling (alphabetical order instead).
+    /// Disable shuffling (alphabetical order instead; frequency weights ignored).
     #[arg(long)]
     no_shuffle: bool,
 
@@ -64,8 +72,93 @@ struct Cli {
     recursive: bool,
 }
 
-/// A shuffled deck of image paths that never deals out an image that is
-/// currently on display somewhere.
+// ---------------------------------------------------------------------------
+// Persistent per-image preferences (weights + blacklist)
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Serialize, Deserialize)]
+struct Prefs {
+    /// path string → frequency multiplier (absent = 1.0)
+    #[serde(default)]
+    weights: HashMap<String, f64>,
+    /// path strings never shown again
+    #[serde(default)]
+    blacklisted: HashSet<String>,
+}
+
+impl Prefs {
+    fn path() -> PathBuf {
+        let base = if cfg!(windows) {
+            std::env::var("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            std::env::var("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::env::var("HOME")
+                        .map(|h| PathBuf::from(h).join(".config"))
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                })
+        };
+        base.join("screenshow").join("prefs.json")
+    }
+
+    fn load() -> Self {
+        let path = Self::path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn save(&self) {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            std::fs::write(&path, json).ok();
+        }
+    }
+
+    fn weight(&self, path: &Path) -> f64 {
+        self.weights
+            .get(&path.to_string_lossy().into_owned())
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    fn adjust_weight(&mut self, path: &Path, factor: f64) {
+        let key = path.to_string_lossy().into_owned();
+        let w = (self.weight(path) * factor).clamp(1.0 / 64.0, 64.0);
+        if (w - 1.0).abs() < f64::EPSILON {
+            self.weights.remove(&key);
+        } else {
+            self.weights.insert(key, w);
+        }
+        self.save();
+    }
+
+    fn reset_weight(&mut self, path: &Path) {
+        self.weights.remove(&path.to_string_lossy().into_owned());
+        self.save();
+    }
+
+    fn blacklist(&mut self, path: &Path) {
+        self.blacklisted.insert(path.to_string_lossy().into_owned());
+        self.save();
+    }
+
+    fn is_blacklisted(&self, path: &Path) -> bool {
+        self.blacklisted.contains(&path.to_string_lossy().into_owned())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deck of images
+// ---------------------------------------------------------------------------
+
 struct Deck {
     images: Vec<PathBuf>,
     order: Vec<usize>,
@@ -83,31 +176,53 @@ impl Deck {
         Deck { images, order, pos: 0, shuffle }
     }
 
-    /// Next image not present in `in_use`, or None if the deck is empty or
-    /// every image is currently displayed.
-    fn next(&mut self, in_use: &HashSet<PathBuf>) -> Option<PathBuf> {
+    /// Next image that is neither blacklisted nor currently displayed,
+    /// sampled proportionally to per-image frequency weights (shuffle mode)
+    /// or in sequence (ordered mode).
+    fn next(&mut self, in_use: &HashSet<PathBuf>, prefs: &Prefs) -> Option<PathBuf> {
         if self.images.is_empty() {
             return None;
         }
-        // Try every remaining position once; reshuffle when we wrap.
-        for _ in 0..self.images.len() {
-            if self.pos >= self.order.len() {
-                self.pos = 0;
-                if self.shuffle {
-                    self.order.shuffle(&mut rand::thread_rng());
+        let available: Vec<&PathBuf> = self
+            .images
+            .iter()
+            .filter(|p| !in_use.contains(*p) && !prefs.is_blacklisted(p))
+            .collect();
+        if available.is_empty() {
+            return None;
+        }
+        if !self.shuffle {
+            // Ordered mode: walk the sorted list from current pos.
+            for _ in 0..self.images.len() {
+                if self.pos >= self.order.len() {
+                    self.pos = 0;
+                }
+                let idx = self.order[self.pos];
+                self.pos += 1;
+                let candidate = self.images[idx].clone();
+                if !in_use.contains(&candidate) && !prefs.is_blacklisted(&candidate) {
+                    return Some(candidate);
                 }
             }
-            let idx = self.order[self.pos];
-            self.pos += 1;
-            let candidate = &self.images[idx];
-            if !in_use.contains(candidate) {
-                return Some(candidate.clone());
+            return None;
+        }
+        // Weighted random sampling.
+        let weights: Vec<f64> = available.iter().map(|p| prefs.weight(p)).collect();
+        let total: f64 = weights.iter().sum();
+        let mut pick = rand::random::<f64>() * total;
+        for (img, w) in available.iter().zip(weights.iter()) {
+            pick -= w;
+            if pick <= 0.0 {
+                return Some((*img).clone());
             }
         }
-        // Everything is on screen already; fall back to any image.
-        Some(self.images[self.order[(self.pos + 1) % self.order.len()]].clone())
+        Some((*available.last().unwrap()).clone())
     }
 }
+
+// ---------------------------------------------------------------------------
+// Screens
+// ---------------------------------------------------------------------------
 
 struct Screen {
     window: Rc<Window>,
@@ -115,16 +230,27 @@ struct Screen {
     group: usize,
     current: Option<PathBuf>,
     next_switch: Instant,
+    interval: f64,
+    paused: bool,
+    fill: bool,
+    cursor: (f64, f64),
+    monitor_index: usize,
+    minimized_by_user: bool,
 }
 
 struct App {
     cli: Cli,
+    folders_per_group: Vec<Vec<PathBuf>>,
     groups: Vec<Deck>,
     screens: Vec<Screen>,
+    prefs: Prefs,
+    menu_window: Option<WindowId>,
     initialized: bool,
+    monitor_sig: Vec<String>,
+    last_monitor_check: Instant,
 }
 
-fn collect_images(folder: &std::path::Path, recursive: bool) -> Vec<PathBuf> {
+fn collect_images(folder: &Path, recursive: bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![folder.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -149,9 +275,10 @@ fn collect_images(folder: &std::path::Path, recursive: bool) -> Vec<PathBuf> {
     out
 }
 
-/// Render `path` scaled-to-fit (upscaling allowed) with black letterbox
-/// borders into the surface buffer.
-fn render(screen: &mut Screen, path: &std::path::Path) {
+/// Render `path` into the surface buffer: fit mode scales-to-fit (upscaling
+/// allowed) with black letterbox borders; fill mode scales-to-cover and
+/// center-crops the overflow.
+fn render(screen: &mut Screen, path: &Path) {
     let size = screen.window.inner_size();
     let (w, h) = match (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
         (Some(w), Some(h)) => (w, h),
@@ -164,7 +291,6 @@ fn render(screen: &mut Screen, path: &std::path::Path) {
         Ok(b) => b,
         Err(_) => return,
     };
-    // Black base — also the letterbox color.
     for px in buf.iter_mut() {
         *px = 0;
     }
@@ -178,21 +304,31 @@ fn render(screen: &mut Screen, path: &std::path::Path) {
         }
     };
 
-    // Scale-to-fit with upscaling allowed, preserving aspect ratio.
-    let scale = (sw as f64 / img.width() as f64).min(sh as f64 / img.height() as f64);
+    let ratio_w = sw as f64 / img.width() as f64;
+    let ratio_h = sh as f64 / img.height() as f64;
+    let scale = if screen.fill {
+        ratio_w.max(ratio_h)
+    } else {
+        ratio_w.min(ratio_h)
+    };
     let tw = ((img.width() as f64 * scale).round() as u32).max(1);
     let th = ((img.height() as f64 * scale).round() as u32).max(1);
-    // Triangle filter is a good speed/quality tradeoff for large upscales.
-    let resized = img.resize_exact(tw, th, image::imageops::FilterType::Triangle).to_rgb8();
+    let resized = img
+        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
+        .to_rgb8();
 
-    let ox = (sw.saturating_sub(tw as usize)) / 2;
-    let oy = (sh.saturating_sub(th as usize)) / 2;
+    // Center the image; in fill mode tw/th exceed the screen and the
+    // offset goes negative — handled by clamping below.
+    let ox = sw as i64 - tw as i64;
+    let oy = sh as i64 - th as i64;
+    let (ox, oy) = (ox / 2, oy / 2);
     for (x, y, pixel) in resized.enumerate_pixels() {
-        let dx = ox + x as usize;
-        let dy = oy + y as usize;
-        if dx < sw && dy < sh {
+        let dx = ox + x as i64;
+        let dy = oy + y as i64;
+        if dx >= 0 && dy >= 0 && (dx as usize) < sw && (dy as usize) < sh {
             let [r, g, b] = pixel.0;
-            buf[dy * sw + dx] = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
+            buf[dy as usize * sw + dx as usize] =
+                ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
         }
     }
     buf.present().ok();
@@ -202,7 +338,258 @@ impl App {
     fn in_use(&self) -> HashSet<PathBuf> {
         self.screens.iter().filter_map(|s| s.current.clone()).collect()
     }
+
+    fn advance(&mut self, idx: usize) {
+        let in_use = self.in_use();
+        let group = self.screens[idx].group;
+        if let Some(next) = self.groups[group].next(&in_use, &self.prefs) {
+            render(&mut self.screens[idx], &next);
+            self.screens[idx].current = Some(next);
+        }
+    }
+
+    fn rescan(&mut self) {
+        let folders_per_group = self.folders_per_group.clone();
+        for (gi, folders) in folders_per_group.iter().enumerate() {
+            let mut images = Vec::new();
+            for folder in folders {
+                images.extend(collect_images(folder, self.cli.recursive));
+            }
+            images.sort();
+            images.dedup();
+            if !images.is_empty() {
+                self.groups[gi] = Deck::new(images, !self.cli.no_shuffle);
+                eprintln!("screenshow: rescanned group {gi}: {} images", self.groups[gi].images.len());
+            }
+        }
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Context menu
+// ---------------------------------------------------------------------------
+
+struct MenuItems {
+    root: muda::Menu,
+    pause_label: bool, // whether "pause" item currently says Resume
+}
+
+fn build_menu(paused: bool, fill: bool) -> muda::Menu {
+    let menu = muda::Menu::new();
+    let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
+
+    menu.append(&item("next", "Next image")).ok();
+    menu.append(&item(
+        "pause",
+        if paused { "Resume this screen" } else { "Pause this screen" },
+    ))
+    .ok();
+    menu.append(&PredefinedMenuItem::separator()).ok();
+
+    let speed = Submenu::new("Speed", true);
+    for (id, text) in [
+        ("speed_half", "2× faster"),
+        ("speed_double", "2× slower"),
+        ("speed_reset", "Reset to startup interval"),
+    ] {
+        speed.append(&item(id, text)).ok();
+    }
+    speed.append(&PredefinedMenuItem::separator()).ok();
+    for (id, text) in [
+        ("speed_s2", "Every 2 seconds"),
+        ("speed_s5", "Every 5 seconds"),
+        ("speed_s10", "Every 10 seconds"),
+        ("speed_s30", "Every 30 seconds"),
+        ("speed_s60", "Every minute"),
+        ("speed_s300", "Every 5 minutes"),
+    ] {
+        speed.append(&item(id, text)).ok();
+    }
+    menu.append(&speed).ok();
+
+    let freq = Submenu::new("Frequency of this image", true);
+    freq.append(&item("freq_up", "Show more often (×2)")).ok();
+    freq.append(&item("freq_down", "Show less often (÷2)")).ok();
+    freq.append(&item("freq_reset", "Reset frequency")).ok();
+    freq.append(&PredefinedMenuItem::separator()).ok();
+    freq.append(&item("freq_exclude", "Never show again (remembered)")).ok();
+    menu.append(&freq).ok();
+
+    let fit = Submenu::new("Fit mode", true);
+    fit.append(&item("fit_letterbox", &format!("Fit with black borders{}", if fill { "" } else { " ✓" }))).ok();
+    fit.append(&item("fit_fill", &format!("Fill screen (crop){}", if fill { " ✓" } else { "" }))).ok();
+    menu.append(&fit).ok();
+
+    menu.append(&PredefinedMenuItem::separator()).ok();
+    menu.append(&item("reveal", "Reveal in file manager")).ok();
+    menu.append(&item("copy_path", "Copy image path")).ok();
+    menu.append(&item("rescan", "Rescan folders for new images")).ok();
+    menu.append(&PredefinedMenuItem::separator()).ok();
+    menu.append(&item("minimize", "Minimize this screen")).ok();
+    menu.append(&item("close_screen", "Close this screen")).ok();
+    menu.append(&item("quit", "Quit screenshow")).ok();
+    menu
+}
+
+/// Show a context menu on the window at logical position (x, y), using the
+/// platform-specific muda entry point. Returns without effect on platforms
+/// without support (currently Linux/*BSD).
+fn popup_menu(menu: &muda::Menu, window: &Window, x: f64, y: f64) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let pos = dpi::Position::Logical(dpi::LogicalPosition::new(x, y));
+    let raw = window.window_handle().map(|h| h.as_raw());
+    #[cfg(target_os = "windows")]
+    if let Ok(RawWindowHandle::Win32(h)) = raw {
+        unsafe {
+            menu.show_context_menu_for_hwnd(h.hwnd.get(), Some(pos));
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(RawWindowHandle::AppKit(h)) = raw {
+        unsafe {
+            menu.show_context_menu_for_nsview(h.ns_view.as_ptr() as *const std::ffi::c_void, Some(pos));
+        }
+        return;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    eprintln!("screenshow: context menus not yet supported on this platform");
+    let _ = (pos, raw);
+}
+
+fn reveal_in_file_manager(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.to_string_lossy()))
+            .spawn()
+            .ok();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg("-R").arg(path).spawn().ok();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            std::process::Command::new("xdg-open").arg(parent).spawn().ok();
+        }
+    }
+}
+
+fn copy_to_clipboard(text: &str) {
+    match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())) {
+        Ok(()) => eprintln!("screenshow: copied to clipboard: {text}"),
+        Err(e) => eprintln!("screenshow: clipboard error: {e}"),
+    }
+}
+
+/// Signature of the current monitor set: names + positions + sizes, so any
+/// power-cycle, reconnect, or rearrangement is detectable.
+fn monitor_signature(monitors: &[winit::monitor::MonitorHandle]) -> Vec<String> {
+    monitors
+        .iter()
+        .map(|m| {
+            let pos = m.position();
+            let size = m.size();
+            format!(
+                "{}:{}x{}@{},{}",
+                m.name().unwrap_or_default(),
+                size.width,
+                size.height,
+                pos.x,
+                pos.y
+            )
+        })
+        .collect()
+}
+
+/// Re-assert borderless fullscreen for every screen after the monitor
+/// set changes (power-cycle, reconnect), restore minimized screens, create
+/// windows for monitors that have no screen, and re-render everything.
+fn recover_screens(app: &mut App, event_loop: &ActiveEventLoop, monitors: &[winit::monitor::MonitorHandle]) {
+    eprintln!("screenshow: monitor set changed — restoring {} screen(s)", app.screens.len());
+    for idx in 0..app.screens.len() {
+        let s = &mut app.screens[idx];
+        let target = monitors.get(s.monitor_index).cloned().or_else(|| monitors.first().cloned());
+        s.window.set_fullscreen(Some(Fullscreen::Borderless(target)));
+        if s.minimized_by_user {
+            // A power-cycle restore is explicit enough to undo a minimize.
+            s.window.set_minimized(false);
+            s.minimized_by_user = false;
+        }
+        raise_window_once(&s.window);
+        if let Some(current) = s.current.clone() {
+            render(s, &current);
+        }
+    }
+
+    // Newly connected monitors beyond the existing screens get their own window.
+    if monitors.len() > app.screens.len() && !app.groups.is_empty() {
+        let context = match SoftContext::new(event_loop.owned_display_handle()) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let n_groups = app.groups.len();
+        for i in app.screens.len()..monitors.len() {
+            let monitor = &monitors[i];
+            let attrs = Window::default_attributes()
+                .with_title(format!(
+                    "screenshow — {}",
+                    monitor.name().unwrap_or_else(|| format!("monitor {i}"))
+                ))
+                .with_fullscreen(Some(Fullscreen::Borderless(Some(monitor.clone()))));
+            if let Ok(window) = event_loop.create_window(attrs) {
+                let window = Rc::new(window);
+                if let Ok(surface) = Surface::new(&context, window.clone()) {
+                            eprintln!("screenshow: created window for reconnected monitor {i}");
+                    app.screens.push(Screen {
+                        window,
+                        surface,
+                        group: i % n_groups,
+                        current: None,
+                        next_switch: Instant::now(),
+                        interval: app.cli.interval,
+                        paused: false,
+                        fill: false,
+                        cursor: (0.0, 0.0),
+                        monitor_index: i,
+                        minimized_by_user: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Raise the window to the top of the z-order exactly once, WITHOUT making
+/// it always-on-top and WITHOUT stealing keyboard focus. Other windows can
+/// still be raised above the slideshow afterwards — this only matters right
+/// after a monitor power-cycle restore, when Windows reshuffles the stack.
+#[cfg(target_os = "windows")]
+fn raise_window_once(window: &Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
+        unsafe {
+            SetWindowPos(
+                h.hwnd.get() as HWND,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn raise_window_once(_window: &Window) {}
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -227,7 +614,7 @@ fn main() -> Result<()> {
         for spec in &cli.groups {
             let (name, paths) = spec
                 .split_once('=')
-                .with_context(|| format!("invalid --group spec {spec:?} (expected NAME=PATH[,PATH...])"))?;
+                .with_context(|| format!("invalid --groups spec {spec:?} (expected NAME=PATH[,PATH...])"))?;
             let folders: Vec<PathBuf> = paths.split(',').map(PathBuf::from).collect();
             group_defs.push((name.to_string(), folders));
         }
@@ -236,6 +623,7 @@ fn main() -> Result<()> {
     }
 
     let mut decks = Vec::new();
+    let mut folders_per_group = Vec::new();
     for (name, folders) in &group_defs {
         let mut images = Vec::new();
         for folder in folders {
@@ -247,7 +635,17 @@ fn main() -> Result<()> {
             anyhow::bail!("group {name:?}: no images found in {folders:?}");
         }
         eprintln!("screenshow: group {name:?}: {} images", images.len());
+        folders_per_group.push(folders.clone());
         decks.push(Deck::new(images, !cli.no_shuffle));
+    }
+
+    let prefs = Prefs::load();
+    if !prefs.blacklisted.is_empty() {
+        eprintln!(
+            "screenshow: loaded prefs: {} weighted, {} blacklisted",
+            prefs.weights.len(),
+            prefs.blacklisted.len()
+        );
     }
 
     let event_loop = EventLoop::new()?;
@@ -255,9 +653,14 @@ fn main() -> Result<()> {
 
     let mut app = App {
         cli,
+        folders_per_group,
         groups: decks,
         screens: Vec::new(),
+        prefs,
+        menu_window: None,
         initialized: false,
+        monitor_sig: Vec::new(),
+        last_monitor_check: Instant::now(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -283,7 +686,10 @@ impl ApplicationHandler for App {
         let n_groups = app.groups.len();
         for (i, monitor) in monitors.iter().enumerate() {
             let attrs = Window::default_attributes()
-                .with_title(format!("screenshow — {}", monitor.name().unwrap_or_else(|| format!("monitor {i}"))))
+                .with_title(format!(
+                    "screenshow — {}",
+                    monitor.name().unwrap_or_else(|| format!("monitor {i}"))
+                ))
                 .with_fullscreen(Some(Fullscreen::Borderless(Some(monitor.clone()))));
             let window = match event_loop.create_window(attrs) {
                 Ok(w) => Rc::new(w),
@@ -299,16 +705,24 @@ impl ApplicationHandler for App {
                     continue;
                 }
             };
-            // Stagger initial switches so screens don't flip in lockstep.
-            let stagger = Duration::from_secs_f64(app.cli.interval * i as f64 / monitors.len().max(1) as f64);
+            let stagger =
+                Duration::from_secs_f64(app.cli.interval * i as f64 / monitors.len().max(1) as f64);
             app.screens.push(Screen {
                 window,
                 surface,
                 group: i % n_groups,
                 current: None,
                 next_switch: Instant::now() + stagger,
+                interval: app.cli.interval,
+                paused: false,
+                fill: false,
+                cursor: (0.0, 0.0),
+                monitor_index: i,
+                minimized_by_user: false,
             });
         }
+        app.monitor_sig = monitor_signature(&monitors);
+        app.last_monitor_check = Instant::now();
         if app.screens.is_empty() {
             event_loop.exit();
         }
@@ -331,8 +745,15 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Escape) => {
                         event_loop.exit();
                     }
+                    Key::Named(NamedKey::Space) => {
+                        // Space: next image on the focused screen.
+                        if let Some(idx) = app.screens.iter().position(|s| s.window.id() == id) {
+                            app.advance(idx);
+                            let iv = app.screens[idx].interval;
+                            app.screens[idx].next_switch = Instant::now() + Duration::from_secs_f64(iv);
+                        }
+                    }
                     Key::Character(c) if c.eq_ignore_ascii_case("q") => {
-                        // Close only this screen.
                         app.screens.retain(|s| s.window.id() != id);
                         if app.screens.is_empty() {
                             event_loop.exit();
@@ -340,6 +761,23 @@ impl ApplicationHandler for App {
                     }
                     _ => {}
                 }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(s) = app.screens.iter_mut().find(|s| s.window.id() == id) {
+                    s.cursor = (position.x, position.y);
+                }
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
+                if state != ElementState::Pressed {
+                    return;
+                }
+                let Some(idx) = app.screens.iter().position(|s| s.window.id() == id) else {
+                    return;
+                };
+                app.menu_window = Some(id);
+                let menu = build_menu(app.screens[idx].paused, app.screens[idx].fill);
+                let (x, y) = app.screens[idx].cursor;
+                popup_menu(&menu, app.screens[idx].window.as_ref(), x, y);
             }
             WindowEvent::Resized(_) => {
                 if let Some(idx) = app.screens.iter().position(|s| s.window.id() == id) {
@@ -359,25 +797,162 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let now = Instant::now();
-        let interval = Duration::from_secs_f64(app.cli.interval);
+        // Drain menu events.
+        let events: Vec<String> = muda::MenuEvent::receiver()
+            .try_iter()
+            .map(|e| e.id.0.clone())
+            .collect();
+        for id in events {
+            handle_menu_event(app, event_loop, &id);
+        }
 
-        // Advance any screens whose time has come.
+        let now = Instant::now();
+
         for idx in 0..app.screens.len() {
+            if app.screens[idx].paused {
+                continue;
+            }
             if now >= app.screens[idx].next_switch {
-                let in_use = app.in_use();
-                let group = app.screens[idx].group;
-                if let Some(next) = app.groups[group].next(&in_use) {
-                    render(&mut app.screens[idx], &next);
-                    app.screens[idx].current = Some(next);
-                }
-                app.screens[idx].next_switch = now + interval;
+                app.advance(idx);
+                let iv = app.screens[idx].interval;
+                app.screens[idx].next_switch = now + Duration::from_secs_f64(iv);
             }
         }
 
-        // Wake up at the next due switch.
-        if let Some(next) = app.screens.iter().map(|s| s.next_switch).min() {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        // Poll the monitor set every 2s; restore screens after power-cycle/reconnect.
+        if app.initialized && now.duration_since(app.last_monitor_check) > Duration::from_secs(2) {
+            app.last_monitor_check = now;
+            let monitors: Vec<_> = event_loop.available_monitors().collect();
+            let sig = monitor_signature(&monitors);
+            if sig != app.monitor_sig {
+                if sig.is_empty() {
+                    // All monitors off — nothing to do yet; signature change on
+                    // power-on will trigger recovery.
+                    app.monitor_sig = sig;
+                } else {
+                    app.monitor_sig = sig;
+                    recover_screens(app, event_loop, &monitors);
+                }
+            }
         }
+
+        // Wake at the next due switch (or soon after, so menu events stay responsive).
+        let next_due = app
+            .screens
+            .iter()
+            .filter(|s| !s.paused)
+            .map(|s| s.next_switch)
+            .min()
+            .unwrap_or_else(|| now + Duration::from_millis(500));
+        let responsive_cap = now + Duration::from_millis(500);
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next_due.min(responsive_cap)));
+    }
+}
+
+fn handle_menu_event(app: &mut App, event_loop: &ActiveEventLoop, id: &str) {
+    let Some(win_id) = app.menu_window else { return };
+    let Some(idx) = app.screens.iter().position(|s| s.window.id() == win_id) else {
+        return;
+    };
+
+    match id {
+        "next" => {
+            app.advance(idx);
+            let iv = app.screens[idx].interval;
+            app.screens[idx].next_switch = Instant::now() + Duration::from_secs_f64(iv);
+        }
+        "pause" => {
+            let paused = !app.screens[idx].paused;
+            app.screens[idx].paused = paused;
+            if !paused {
+                let iv = app.screens[idx].interval;
+                app.screens[idx].next_switch = Instant::now() + Duration::from_secs_f64(iv);
+            }
+            eprintln!("screenshow: screen {} {}", idx, if paused { "paused" } else { "resumed" });
+        }
+        "speed_half" | "speed_double" | "speed_reset" => {
+            let cur = app.screens[idx].interval;
+            app.screens[idx].interval = match id {
+                "speed_half" => (cur / 2.0).max(0.5),
+                "speed_double" => (cur * 2.0).min(3600.0),
+                _ => app.cli.interval,
+            };
+            let iv = app.screens[idx].interval;
+            app.screens[idx].next_switch = Instant::now() + Duration::from_secs_f64(iv);
+            eprintln!("screenshow: screen {idx} interval now {iv}s");
+        }
+        s if s.starts_with("speed_s") => {
+            if let Ok(secs) = s.trim_start_matches("speed_s").parse::<f64>() {
+                app.screens[idx].interval = secs;
+                app.screens[idx].next_switch = Instant::now() + Duration::from_secs_f64(secs);
+                eprintln!("screenshow: screen {idx} interval now {secs}s");
+            }
+        }
+        "freq_up" | "freq_down" | "freq_reset" | "freq_exclude" => {
+            let Some(current) = app.screens[idx].current.clone() else { return };
+            match id {
+                "freq_up" => {
+                    app.prefs.adjust_weight(&current, 2.0);
+                    eprintln!(
+                        "screenshow: {} weight now ×{}",
+                        current.display(),
+                        app.prefs.weight(&current)
+                    );
+                }
+                "freq_down" => {
+                    app.prefs.adjust_weight(&current, 0.5);
+                    eprintln!(
+                        "screenshow: {} weight now ×{}",
+                        current.display(),
+                        app.prefs.weight(&current)
+                    );
+                }
+                "freq_reset" => {
+                    app.prefs.reset_weight(&current);
+                    eprintln!("screenshow: {} weight reset", current.display());
+                }
+                _ => {
+                    app.prefs.blacklist(&current);
+                    eprintln!("screenshow: blacklisted {}", current.display());
+                    app.advance(idx);
+                    let iv = app.screens[idx].interval;
+                    app.screens[idx].next_switch = Instant::now() + Duration::from_secs_f64(iv);
+                }
+            }
+        }
+        "fit_letterbox" | "fit_fill" => {
+            app.screens[idx].fill = id == "fit_fill";
+            if let Some(current) = app.screens[idx].current.clone() {
+                render(&mut app.screens[idx], &current);
+            }
+        }
+        "reveal" => {
+            if let Some(current) = &app.screens[idx].current {
+                reveal_in_file_manager(current);
+            }
+        }
+        "copy_path" => {
+            if let Some(current) = &app.screens[idx].current {
+                copy_to_clipboard(&current.to_string_lossy());
+            }
+        }
+        "rescan" => {
+            app.rescan();
+        }
+        "minimize" => {
+            app.screens[idx].window.set_minimized(true);
+            app.screens[idx].minimized_by_user = true;
+        }
+        "close_screen" => {
+            app.screens.remove(idx);
+            app.menu_window = None;
+            if app.screens.is_empty() {
+                event_loop.exit();
+            }
+        }
+        "quit" => {
+            event_loop.exit();
+        }
+        _ => {}
     }
 }
