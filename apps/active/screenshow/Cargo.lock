@@ -2516,6 +2516,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustface"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4f424114377bca2895e448e98949a3afa2cfcbb2fce1945bcc4fc815dc65760"
+
+[[package]]
 name = "rustix"
 version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2571,6 +2577,7 @@ dependencies = [
  "muda",
  "rand 0.8.8",
  "rfd",
+ "rustface",
  "serde",
  "serde_json",
  "softbuffer",

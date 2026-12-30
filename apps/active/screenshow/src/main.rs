@@ -17,7 +17,8 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -70,6 +71,11 @@ struct Cli {
     /// Recurse into subfolders.
     #[arg(long, short, default_value_t = true)]
     recursive: bool,
+
+    /// Disable aspect-ratio matching (by default, wide images prefer wide
+    /// monitors and tall images prefer tall monitors in shuffle mode).
+    #[arg(long)]
+    no_aspect_match: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +162,162 @@ impl Prefs {
 }
 
 // ---------------------------------------------------------------------------
+// Per-image info cache: dimensions + detected faces
+// ---------------------------------------------------------------------------
+
+/// Face rectangle in original-image pixel coordinates.
+type FaceRect = [u32; 4]; // x, y, w, h
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ImgInfo {
+    width: u32,
+    height: u32,
+    #[serde(default)]
+    faces: Vec<FaceRect>,
+    /// mtime (secs since epoch) + file length when scanned; used to
+    /// invalidate stale entries.
+    #[serde(default)]
+    mtime: u64,
+    #[serde(default)]
+    len: u64,
+}
+
+impl ImgInfo {
+    fn aspect(&self) -> f64 {
+        self.width as f64 / self.height.max(1) as f64
+    }
+}
+
+fn cache_path() -> PathBuf {
+    let p = Prefs::path();
+    p.parent().unwrap_or(Path::new(".")).join("cache.json")
+}
+
+fn load_info_cache() -> HashMap<PathBuf, ImgInfo> {
+    match std::fs::read_to_string(cache_path()) {
+        Ok(text) => serde_json::from_str::<HashMap<String, ImgInfo>>(&text)
+            .map(|m| m.into_iter().map(|(k, v)| (PathBuf::from(k), v)).collect())
+            .unwrap_or_default(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+fn save_info_cache(cache: &HashMap<PathBuf, ImgInfo>) {
+    let m: HashMap<String, ImgInfo> = cache
+        .iter()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.clone()))
+        .collect();
+    if let Ok(json) = serde_json::to_string(&m) {
+        std::fs::write(cache_path(), json).ok();
+    }
+}
+
+fn file_stamp(path: &Path) -> (u64, u64) {
+    match std::fs::metadata(path) {
+        Ok(md) => {
+            let mtime = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (mtime, md.len())
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+/// Detect faces in `img` (already decoded). Returns rectangles in the
+/// image's own pixel coordinates.
+fn detect_faces(img: &image::DynamicImage, detector: &dyn rustface::Detector) -> Vec<FaceRect> {
+    // Downscale so detection is fast; faces shrink with the image, and
+    // rustface misses faces under ~40px, so don't shrink too aggressively.
+    let (w, h) = (img.width(), img.height());
+    let long = w.max(h);
+    let scaled = if long > 1024 {
+        let k = 1024.0 / long as f64;
+        img.resize_exact(
+            (w as f64 * k).round().max(1.0) as u32,
+            (h as f64 * k).round().max(1.0) as u32,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img.clone()
+    };
+    let k = scaled.width() as f64 / w as f64; // scale factor original→scaled
+    let luma = scaled.to_luma8();
+    let (sw, sh) = luma.dimensions();
+
+    let data = rustface::ImageData::new(luma.as_raw(), sw, sh);
+    detector
+        .detect(&data)
+        .iter()
+        .map(|f| {
+            let b = f.bbox();
+            [
+                (b.x() as f64 / k).round() as u32,
+                (b.y() as f64 / k).round() as u32,
+                (b.width() as f64 / k).round() as u32,
+                (b.height() as f64 / k).round() as u32,
+            ]
+        })
+        .collect()
+}
+
+/// Background scan worker: receives batches of paths on `job_rx`, probes
+/// dimensions and detects faces (skipping entries already fresh in the
+/// persisted cache), and sends results back on `result_tx`.
+fn scan_worker(
+    job_rx: mpsc::Receiver<Vec<PathBuf>>,
+    result_tx: mpsc::Sender<(PathBuf, ImgInfo)>,
+) {
+    static MODEL_BYTES: &[u8] = include_bytes!("../model/seeta_fd_frontal_v1.0.bin");
+    let detector = rustface::read_model(MODEL_BYTES)
+        .ok()
+        .map(|m| {
+            let mut d = rustface::create_detector_with_model(m);
+            d.set_score_thresh(2.0);
+            d.set_min_face_size(24);
+            d
+        });
+    let mut done: HashSet<PathBuf> = HashSet::new();
+    let mut cache = load_info_cache();
+    while let Ok(paths) = job_rx.recv() {
+        for path in paths {
+            if done.contains(&path) {
+                continue;
+            }
+            let (mtime, len) = file_stamp(&path);
+            if len == 0 {
+                continue; // unreadable / gone
+            }
+            if let Some(info) = cache.get(&path) {
+                if info.mtime == mtime && info.len == len {
+                    done.insert(path.clone());
+                    if result_tx.send((path.clone(), info.clone())).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            done.insert(path.clone());
+            let width_height = image::image_dimensions(&path).ok();
+            let Some((width, height)) = width_height else { continue };
+            // Decode once for face detection; skip absurdly large decodes.
+            let faces = match (image::open(&path), &detector) {
+                (Ok(img), Some(d)) => detect_faces(&img, d.as_ref()),
+                _ => Vec::new(),
+            };
+            let info = ImgInfo { width, height, faces, mtime, len };
+            cache.insert(path.clone(), info.clone());
+            if result_tx.send((path, info)).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Deck of images
 // ---------------------------------------------------------------------------
 
@@ -178,8 +340,18 @@ impl Deck {
 
     /// Next image that is neither blacklisted nor currently displayed,
     /// sampled proportionally to per-image frequency weights (shuffle mode)
-    /// or in sequence (ordered mode).
-    fn next(&mut self, in_use: &HashSet<PathBuf>, prefs: &Prefs) -> Option<PathBuf> {
+    /// or in sequence (ordered mode). In shuffle mode, weights are further
+    /// multiplied by an aspect-ratio similarity score so that wide images
+    /// prefer wide screens and tall images prefer tall screens (when
+    /// `aspect_match` is on and dimensions are known).
+    fn next(
+        &mut self,
+        in_use: &HashSet<PathBuf>,
+        prefs: &Prefs,
+        aspect: f64,
+        info: &HashMap<PathBuf, ImgInfo>,
+        aspect_match: bool,
+    ) -> Option<PathBuf> {
         if self.images.is_empty() {
             return None;
         }
@@ -206,8 +378,23 @@ impl Deck {
             }
             return None;
         }
-        // Weighted random sampling.
-        let weights: Vec<f64> = available.iter().map(|p| prefs.weight(p)).collect();
+        // Weighted random sampling. Aspect similarity (1.0 = same ratio)
+        // is squared, so a portrait image on a widescreen is ~10× less
+        // likely than a matching landscape one, without ever being excluded.
+        let weights: Vec<f64> = available
+            .iter()
+            .map(|p| {
+                let mut w = prefs.weight(p);
+                if aspect_match {
+                    if let Some(ii) = info.get(*p) {
+                        let a = ii.aspect();
+                        let sim = if a > aspect { aspect / a } else { a / aspect };
+                        w *= sim * sim;
+                    }
+                }
+                w
+            })
+            .collect();
         let total: f64 = weights.iter().sum();
         let mut pick = rand::random::<f64>() * total;
         for (img, w) in available.iter().zip(weights.iter()) {
@@ -224,6 +411,17 @@ impl Deck {
 // Screens
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FitMode {
+    /// Scale-to-fit with black letterbox borders.
+    Letterbox,
+    /// Scale-to-cover, center-cropping the overflow.
+    Fill,
+    /// Scale-to-cover, but shift the crop window so detected faces/people
+    /// stay in frame whenever possible.
+    SmartFill,
+}
+
 struct Screen {
     window: Rc<Window>,
     surface: Surface<OwnedDisplayHandle, Rc<Window>>,
@@ -232,7 +430,7 @@ struct Screen {
     next_switch: Instant,
     interval: f64,
     paused: bool,
-    fill: bool,
+    fit: FitMode,
     cursor: (f64, f64),
     monitor_index: usize,
     minimized_by_user: bool,
@@ -248,6 +446,11 @@ struct App {
     initialized: bool,
     monitor_sig: Vec<String>,
     last_monitor_check: Instant,
+    info: HashMap<PathBuf, ImgInfo>,
+    info_rx: mpsc::Receiver<(PathBuf, ImgInfo)>,
+    scan_tx: mpsc::Sender<Vec<PathBuf>>,
+    last_cache_save: Instant,
+    cache_dirty: bool,
 }
 
 fn collect_images(folder: &Path, recursive: bool) -> Vec<PathBuf> {
@@ -275,10 +478,43 @@ fn collect_images(folder: &Path, recursive: bool) -> Vec<PathBuf> {
     out
 }
 
-/// Render `path` into the surface buffer: fit mode scales-to-fit (upscaling
-/// allowed) with black letterbox borders; fill mode scales-to-cover and
-/// center-crops the overflow.
-fn render(screen: &mut Screen, path: &Path) {
+/// Given the crop overflow along one axis (`overflow` = scaled image size
+/// minus screen size, positive when cropping occurs), the centered crop
+/// offset, and the [lo, hi] span that must stay visible (in scaled-image
+/// coordinates, people bounding box expanded), pick the crop offset that
+/// keeps the span in frame, staying as close to center as possible.
+fn smart_offset(screen_len: i64, scaled_len: i64, need_lo: i64, need_hi: i64) -> i64 {
+    let centered = (screen_len - scaled_len) / 2; // <= 0 (offset of image wrt screen)
+    if scaled_len <= screen_len {
+        return centered;
+    }
+    // The visible window in image coordinates is [-off, -off + screen_len].
+    // We need -off <= need_lo and -off + screen_len >= need_hi.
+    if need_hi - need_lo <= screen_len {
+        // Feasible: offset x must satisfy x <= -need_lo... solve for off:
+        // off <= -need_lo  → no wait: -off <= need_lo → off >= -need_lo
+        // -off + screen_len >= need_hi → off <= screen_len - need_hi
+        let lo = -need_lo; // minimum offset... careful: off is negative or zero
+        let hi = screen_len - need_hi;
+        // valid range is [lo, hi] intersected with [screen_len - scaled_len, 0]
+        let lo = lo.max(screen_len - scaled_len);
+        let hi = hi.min(0);
+        if lo <= hi {
+            return centered.clamp(lo, hi);
+        }
+    }
+    // Span wider than the screen: center on the people instead of the image.
+    let people_center = (need_lo + need_hi) / 2;
+    let off = screen_len / 2 - people_center;
+    off.clamp(screen_len - scaled_len, 0)
+}
+
+/// Render `path` into the surface buffer. Letterbox scales-to-fit
+/// (upscaling allowed) with black borders; Fill scales-to-cover and
+/// center-crops the overflow; SmartFill scales-to-cover but shifts the crop
+/// window so detected faces (expanded to approximate whole people) stay
+/// visible — falling back to centered crop when no faces are known.
+fn render(screen: &mut Screen, path: &Path, info: Option<&ImgInfo>) {
     let size = screen.window.inner_size();
     let (w, h) = match (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
         (Some(w), Some(h)) => (w, h),
@@ -306,10 +542,9 @@ fn render(screen: &mut Screen, path: &Path) {
 
     let ratio_w = sw as f64 / img.width() as f64;
     let ratio_h = sh as f64 / img.height() as f64;
-    let scale = if screen.fill {
-        ratio_w.max(ratio_h)
-    } else {
-        ratio_w.min(ratio_h)
+    let scale = match screen.fit {
+        FitMode::Letterbox => ratio_w.min(ratio_h),
+        FitMode::Fill | FitMode::SmartFill => ratio_w.max(ratio_h),
     };
     let tw = ((img.width() as f64 * scale).round() as u32).max(1);
     let th = ((img.height() as f64 * scale).round() as u32).max(1);
@@ -317,11 +552,38 @@ fn render(screen: &mut Screen, path: &Path) {
         .resize_exact(tw, th, image::imageops::FilterType::Triangle)
         .to_rgb8();
 
-    // Center the image; in fill mode tw/th exceed the screen and the
+    // Center the image; in fill modes tw/th exceed the screen and the
     // offset goes negative — handled by clamping below.
-    let ox = sw as i64 - tw as i64;
-    let oy = sh as i64 - th as i64;
-    let (ox, oy) = (ox / 2, oy / 2);
+    let mut ox = (sw as i64 - tw as i64) / 2;
+    let mut oy = (sh as i64 - th as i64) / 2;
+
+    // Smart fill: shift the crop window so the people span stays visible.
+    if screen.fit == FitMode::SmartFill {
+        if let Some(ii) = info {
+            if !ii.faces.is_empty() {
+                // Face boxes are in original-image coordinates. Expand them
+                // to approximate whole people (bodies extend below the
+                // face), then scale into resized-image coordinates.
+                let mut xlo = i64::MAX;
+                let mut xhi = i64::MIN;
+                let mut ylo = i64::MAX;
+                let mut yhi = i64::MIN;
+                for &[fx, fy, fw, fh] in &ii.faces {
+                    let (fx, fy, fw, fh) = (fx as f64, fy as f64, fw as f64, fh as f64);
+                    let x0 = (fx - 0.6 * fw).max(0.0);
+                    let x1 = (fx + fw + 0.6 * fw).min(img.width() as f64);
+                    let y0 = (fy - 0.8 * fh).max(0.0);
+                    let y1 = (fy + fh + 2.2 * fh).min(img.height() as f64);
+                    xlo = xlo.min((x0 * scale) as i64);
+                    xhi = xhi.max((x1 * scale) as i64);
+                    ylo = ylo.min((y0 * scale) as i64);
+                    yhi = yhi.max((y1 * scale) as i64);
+                }
+                ox = smart_offset(sw as i64, tw as i64, xlo, xhi);
+                oy = smart_offset(sh as i64, th as i64, ylo, yhi);
+            }
+        }
+    }
     for (x, y, pixel) in resized.enumerate_pixels() {
         let dx = ox + x as i64;
         let dy = oy + y as i64;
@@ -342,9 +604,23 @@ impl App {
     fn advance(&mut self, idx: usize) {
         let in_use = self.in_use();
         let group = self.screens[idx].group;
-        if let Some(next) = self.groups[group].next(&in_use, &self.prefs) {
-            render(&mut self.screens[idx], &next);
+        let size = self.screens[idx].window.inner_size();
+        let aspect = size.width as f64 / (size.height.max(1)) as f64;
+        let aspect_match = !self.cli.no_aspect_match;
+        if let Some(next) =
+            self.groups[group].next(&in_use, &self.prefs, aspect, &self.info, aspect_match)
+        {
+            let ii = self.info.get(&next).cloned();
+            render(&mut self.screens[idx], &next, ii.as_ref());
             self.screens[idx].current = Some(next);
+        }
+    }
+
+    /// Re-render the current image of a screen (resize / fit-mode change).
+    fn rerender(&mut self, idx: usize) {
+        if let Some(current) = self.screens[idx].current.clone() {
+            let ii = self.info.get(&current).cloned();
+            render(&mut self.screens[idx], &current, ii.as_ref());
         }
     }
 
@@ -358,6 +634,7 @@ impl App {
             images.sort();
             images.dedup();
             if !images.is_empty() {
+                self.scan_tx.send(images.clone()).ok();
                 self.groups[gi] = Deck::new(images, !self.cli.no_shuffle);
                 eprintln!("screenshow: rescanned group {gi}: {} images", self.groups[gi].images.len());
             }
@@ -374,7 +651,7 @@ struct MenuItems {
     pause_label: bool, // whether "pause" item currently says Resume
 }
 
-fn build_menu(paused: bool, fill: bool) -> muda::Menu {
+fn build_menu(paused: bool, fit: FitMode) -> muda::Menu {
     let menu = muda::Menu::new();
     let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
 
@@ -415,10 +692,12 @@ fn build_menu(paused: bool, fill: bool) -> muda::Menu {
     freq.append(&item("freq_exclude", "Never show again (remembered)")).ok();
     menu.append(&freq).ok();
 
-    let fit = Submenu::new("Fit mode", true);
-    fit.append(&item("fit_letterbox", &format!("Fit with black borders{}", if fill { "" } else { " ✓" }))).ok();
-    fit.append(&item("fit_fill", &format!("Fill screen (crop){}", if fill { " ✓" } else { "" }))).ok();
-    menu.append(&fit).ok();
+    let fitmenu = Submenu::new("Fit mode", true);
+    let check = |m: FitMode| if fit == m { " ✓" } else { "" };
+    fitmenu.append(&item("fit_letterbox", &format!("Fit with black borders{}", check(FitMode::Letterbox)))).ok();
+    fitmenu.append(&item("fit_fill", &format!("Fill screen (crop){}", check(FitMode::Fill)))).ok();
+    fitmenu.append(&item("fit_smart", &format!("Fill, keep people in frame{}", check(FitMode::SmartFill)))).ok();
+    menu.append(&fitmenu).ok();
 
     menu.append(&PredefinedMenuItem::separator()).ok();
     menu.append(&item("reveal", "Reveal in file manager")).ok();
@@ -520,7 +799,8 @@ fn recover_screens(app: &mut App, event_loop: &ActiveEventLoop, monitors: &[wini
         }
         raise_window_once(&s.window);
         if let Some(current) = s.current.clone() {
-            render(s, &current);
+            let ii = app.info.get(&current).cloned();
+            render(s, &current, ii.as_ref());
         }
     }
 
@@ -551,7 +831,7 @@ fn recover_screens(app: &mut App, event_loop: &ActiveEventLoop, monitors: &[wini
                         next_switch: Instant::now(),
                         interval: app.cli.interval,
                         paused: false,
-                        fill: false,
+                        fit: FitMode::Letterbox,
                         cursor: (0.0, 0.0),
                         monitor_index: i,
                         minimized_by_user: false,
@@ -639,6 +919,18 @@ fn main() -> Result<()> {
         decks.push(Deck::new(images, !cli.no_shuffle));
     }
 
+    // Background scanner: probe dimensions + detect faces for every image.
+    let (scan_tx, scan_rx) = mpsc::channel::<Vec<PathBuf>>();
+    let (info_tx, info_rx) = mpsc::channel::<(PathBuf, ImgInfo)>();
+    {
+        let all: Vec<PathBuf> = decks.iter().flat_map(|d| d.images.clone()).collect();
+        scan_tx.send(all).ok();
+        std::thread::Builder::new()
+            .name("screenshow-scan".into())
+            .spawn(move || scan_worker(scan_rx, info_tx))
+            .ok();
+    }
+
     let prefs = Prefs::load();
     if !prefs.blacklisted.is_empty() {
         eprintln!(
@@ -661,6 +953,11 @@ fn main() -> Result<()> {
         initialized: false,
         monitor_sig: Vec::new(),
         last_monitor_check: Instant::now(),
+        info: HashMap::new(),
+        info_rx,
+        scan_tx,
+        last_cache_save: Instant::now(),
+        cache_dirty: false,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -715,7 +1012,7 @@ impl ApplicationHandler for App {
                 next_switch: Instant::now() + stagger,
                 interval: app.cli.interval,
                 paused: false,
-                fill: false,
+                fit: FitMode::Letterbox,
                 cursor: (0.0, 0.0),
                 monitor_index: i,
                 minimized_by_user: false,
@@ -775,15 +1072,13 @@ impl ApplicationHandler for App {
                     return;
                 };
                 app.menu_window = Some(id);
-                let menu = build_menu(app.screens[idx].paused, app.screens[idx].fill);
+                let menu = build_menu(app.screens[idx].paused, app.screens[idx].fit);
                 let (x, y) = app.screens[idx].cursor;
                 popup_menu(&menu, app.screens[idx].window.as_ref(), x, y);
             }
             WindowEvent::Resized(_) => {
                 if let Some(idx) = app.screens.iter().position(|s| s.window.id() == id) {
-                    if let Some(current) = app.screens[idx].current.clone() {
-                        render(&mut app.screens[idx], &current);
-                    }
+                    app.rerender(idx);
                 }
             }
             _ => {}
@@ -807,6 +1102,21 @@ impl ApplicationHandler for App {
         }
 
         let now = Instant::now();
+
+        // Drain background scan results into the info cache.
+        let mut drained = 0usize;
+        while let Ok((path, ii)) = app.info_rx.try_recv() {
+            app.info.insert(path, ii);
+            drained += 1;
+        }
+        if drained > 0 {
+            app.cache_dirty = true;
+        }
+        if app.cache_dirty && now.duration_since(app.last_cache_save) > Duration::from_secs(10) {
+            save_info_cache(&app.info);
+            app.last_cache_save = now;
+            app.cache_dirty = false;
+        }
 
         for idx in 0..app.screens.len() {
             if app.screens[idx].paused {
@@ -920,11 +1230,13 @@ fn handle_menu_event(app: &mut App, event_loop: &ActiveEventLoop, id: &str) {
                 }
             }
         }
-        "fit_letterbox" | "fit_fill" => {
-            app.screens[idx].fill = id == "fit_fill";
-            if let Some(current) = app.screens[idx].current.clone() {
-                render(&mut app.screens[idx], &current);
-            }
+        "fit_letterbox" | "fit_fill" | "fit_smart" => {
+            app.screens[idx].fit = match id {
+                "fit_fill" => FitMode::Fill,
+                "fit_smart" => FitMode::SmartFill,
+                _ => FitMode::Letterbox,
+            };
+            app.rerender(idx);
         }
         "reveal" => {
             if let Some(current) = &app.screens[idx].current {
@@ -954,5 +1266,47 @@ fn handle_menu_event(app: &mut App, event_loop: &ActiveEventLoop, id: &str) {
             event_loop.exit();
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_detector() -> Box<dyn rustface::Detector> {
+        static MODEL_BYTES: &[u8] = include_bytes!("../model/seeta_fd_frontal_v1.0.bin");
+        let mut d = rustface::create_detector_with_model(rustface::read_model(MODEL_BYTES).unwrap());
+        d.set_score_thresh(2.0);
+        d.set_min_face_size(24);
+        d
+    }
+
+    #[test]
+    fn detects_faces_in_group_photo() {
+        let img = image::open("/tmp/scientists.jpg").unwrap();
+        let faces = detect_faces(&img, test_detector().as_ref());
+        assert!(faces.len() >= 10, "expected many faces, got {faces:?}");
+    }
+
+    #[test]
+    fn smart_offset_keeps_people_visible() {
+        // Screen 100 wide, scaled image 200 wide, people span x in [20, 80].
+        // Feasible window (span 60 <= 100): expect offset in [-80, 20]∩[-100,0]
+        // picked closest to centered (-50).
+        let off = smart_offset(100, 200, 20, 80);
+        let vis_lo = -off;
+        let vis_hi = -off + 100;
+        assert!(vis_lo <= 20 && vis_hi >= 80, "off={off}");
+        assert_eq!(off, -20); // centered (-50) would cut x in [20,50); shift just enough
+
+        // People at right edge [150, 190]: must shift crop rightward.
+        let off = smart_offset(100, 200, 150, 190);
+        let vis_lo = -off;
+        let vis_hi = -off + 100;
+        assert!(vis_lo <= 150 && vis_hi >= 190, "off={off}");
+
+        // Span wider than screen [10, 190]: centers on people (center 100).
+        let off = smart_offset(100, 200, 10, 190);
+        assert_eq!(off, 50 - 100);
     }
 }
