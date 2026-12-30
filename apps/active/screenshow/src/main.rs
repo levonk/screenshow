@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 //! screenshow — multi-monitor fullscreen slideshow.
 //!
 //! One borderless fullscreen window per monitor. Images are scaled to fill as
@@ -82,6 +84,21 @@ struct Cli {
 // Persistent per-image preferences (weights + blacklist)
 // ---------------------------------------------------------------------------
 
+/// Per-group source adjustments made through the context menu, persisted
+/// and re-applied on top of the command-line folders at startup.
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct SourceDelta {
+    /// folders added via the menu (beyond the command-line ones)
+    #[serde(default)]
+    added_folders: Vec<String>,
+    /// command-line folders removed via the menu
+    #[serde(default)]
+    removed_folders: Vec<String>,
+    /// individual image files added via the menu
+    #[serde(default)]
+    added_images: Vec<String>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Prefs {
     /// path string → frequency multiplier (absent = 1.0)
@@ -90,6 +107,9 @@ struct Prefs {
     /// path strings never shown again
     #[serde(default)]
     blacklisted: HashSet<String>,
+    /// group name → source adjustments
+    #[serde(default)]
+    sources: HashMap<String, SourceDelta>,
 }
 
 impl Prefs {
@@ -158,6 +178,77 @@ impl Prefs {
 
     fn is_blacklisted(&self, path: &Path) -> bool {
         self.blacklisted.contains(&path.to_string_lossy().into_owned())
+    }
+
+    fn source_delta(&mut self, group: &str) -> &mut SourceDelta {
+        self.sources.entry(group.to_string()).or_default()
+    }
+
+    /// Record a folder added through the menu. If it was previously
+    /// removed, the removal is simply cancelled.
+    fn add_folder(&mut self, group: &str, path: &Path) {
+        let key = path.to_string_lossy().into_owned();
+        let d = self.source_delta(group);
+        if let Some(pos) = d.removed_folders.iter().position(|f| f == &key) {
+            d.removed_folders.remove(pos);
+        } else if !d.added_folders.contains(&key) {
+            d.added_folders.push(key);
+        }
+        self.save();
+    }
+
+    /// Record a folder removed through the menu. Folders the user added
+    /// earlier just drop out of the added list; command-line folders are
+    /// remembered as removed.
+    fn remove_folder(&mut self, group: &str, path: &Path, was_added: bool) {
+        let key = path.to_string_lossy().into_owned();
+        let d = self.source_delta(group);
+        if was_added {
+            d.added_folders.retain(|f| f != &key);
+        } else if !d.removed_folders.contains(&key) {
+            d.removed_folders.push(key);
+        }
+        self.save();
+    }
+
+    fn add_images(&mut self, group: &str, paths: &[PathBuf]) {
+        let d = self.source_delta(group);
+        for p in paths {
+            let key = p.to_string_lossy().into_owned();
+            if !d.added_images.contains(&key) {
+                d.added_images.push(key);
+            }
+        }
+        self.save();
+    }
+
+    fn remove_added_image(&mut self, group: &str, path: &Path) {
+        let key = path.to_string_lossy().into_owned();
+        self.source_delta(group).added_images.retain(|f| f != &key);
+        self.save();
+    }
+
+    /// Effective folder list for a group: command-line folders plus
+    /// menu-added ones, minus menu-removed ones.
+    fn effective_folders(&self, group: &str, cli_folders: &[PathBuf]) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = cli_folders.to_vec();
+        if let Some(d) = self.sources.get(group) {
+            for f in &d.added_folders {
+                let p = PathBuf::from(f);
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+            out.retain(|p| !d.removed_folders.contains(&p.to_string_lossy().into_owned()));
+        }
+        out
+    }
+
+    fn effective_added_images(&self, group: &str) -> Vec<PathBuf> {
+        self.sources
+            .get(group)
+            .map(|d| d.added_images.iter().map(PathBuf::from).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -438,7 +529,9 @@ struct Screen {
 
 struct App {
     cli: Cli,
+    group_names: Vec<String>,
     folders_per_group: Vec<Vec<PathBuf>>,
+    extra_images_per_group: Vec<Vec<PathBuf>>,
     groups: Vec<Deck>,
     screens: Vec<Screen>,
     prefs: Prefs,
@@ -626,19 +719,75 @@ impl App {
 
     fn rescan(&mut self) {
         let folders_per_group = self.folders_per_group.clone();
+        let extras = self.extra_images_per_group.clone();
         for (gi, folders) in folders_per_group.iter().enumerate() {
             let mut images = Vec::new();
             for folder in folders {
                 images.extend(collect_images(folder, self.cli.recursive));
             }
+            images.extend(extras.get(gi).cloned().unwrap_or_default().iter().filter(|p| p.exists()).cloned());
             images.sort();
             images.dedup();
             if !images.is_empty() {
                 self.scan_tx.send(images.clone()).ok();
                 self.groups[gi] = Deck::new(images, !self.cli.no_shuffle);
                 eprintln!("screenshow: rescanned group {gi}: {} images", self.groups[gi].images.len());
+            } else {
+                self.groups[gi] = Deck::new(images, !self.cli.no_shuffle);
+                eprintln!("screenshow: group {gi} has no images");
             }
         }
+    }
+
+    /// Add folders to a group's pool (persisted) and rescan.
+    fn source_add_folders(&mut self, group: usize, paths: Vec<PathBuf>) {
+        let name = self.group_names[group].clone();
+        for p in &paths {
+            if !self.folders_per_group[group].contains(p) {
+                self.folders_per_group[group].push(p.clone());
+            }
+            self.prefs.add_folder(&name, p);
+        }
+        eprintln!("screenshow: added {} folder(s) to group {name:?}", paths.len());
+        self.rescan();
+    }
+
+    /// Remove one folder from a group's pool (persisted) and rescan.
+    fn source_remove_folder(&mut self, group: usize, folder: &Path) {
+        let name = self.group_names[group].clone();
+        // Was this folder itself menu-added? Then removal cancels the addition.
+        let was_added = self
+            .prefs
+            .sources
+            .get(&name)
+            .map(|d| d.added_folders.contains(&folder.to_string_lossy().into_owned()))
+            .unwrap_or(false);
+        self.folders_per_group[group].retain(|f| f != folder);
+        self.prefs.remove_folder(&name, folder, was_added);
+        eprintln!("screenshow: removed folder {} from group {name:?}", folder.display());
+        self.rescan();
+    }
+
+    /// Add individual image files to a group (persisted) and rescan.
+    fn source_add_images(&mut self, group: usize, paths: Vec<PathBuf>) {
+        let name = self.group_names[group].clone();
+        for p in &paths {
+            if !self.extra_images_per_group[group].contains(p) {
+                self.extra_images_per_group[group].push(p.clone());
+            }
+        }
+        self.prefs.add_images(&name, &paths);
+        eprintln!("screenshow: added {} picture(s) to group {name:?}", paths.len());
+        self.rescan();
+    }
+
+    /// Remove an individually-added picture (persisted) and rescan.
+    fn source_remove_added_image(&mut self, group: usize, path: &Path) {
+        let name = self.group_names[group].clone();
+        self.extra_images_per_group[group].retain(|p| p != path);
+        self.prefs.remove_added_image(&name, path);
+        eprintln!("screenshow: removed picture {} from group {name:?}", path.display());
+        self.rescan();
     }
 }
 
@@ -646,12 +795,21 @@ impl App {
 // Context menu
 // ---------------------------------------------------------------------------
 
-struct MenuItems {
-    root: muda::Menu,
-    pause_label: bool, // whether "pause" item currently says Resume
+fn shorten_path(path: &Path) -> String {
+    // Last two components are usually enough to recognize a folder.
+    let mut parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if parts.len() > 2 {
+        parts = parts.split_off(parts.len() - 2);
+        format!("…/{}", parts.join("/"))
+    } else {
+        path.to_string_lossy().into_owned()
+    }
 }
 
-fn build_menu(paused: bool, fit: FitMode) -> muda::Menu {
+fn build_menu(paused: bool, fit: FitMode, folders: &[PathBuf], added_images: &[PathBuf]) -> muda::Menu {
     let menu = muda::Menu::new();
     let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
 
@@ -698,6 +856,25 @@ fn build_menu(paused: bool, fit: FitMode) -> muda::Menu {
     fitmenu.append(&item("fit_fill", &format!("Fill screen (crop){}", check(FitMode::Fill)))).ok();
     fitmenu.append(&item("fit_smart", &format!("Fill, keep people in frame{}", check(FitMode::SmartFill)))).ok();
     menu.append(&fitmenu).ok();
+
+    let sources = Submenu::new("Sources", true);
+    sources.append(&item("src_add_folder", "Add folder…")).ok();
+    sources.append(&item("src_add_images", "Add individual pictures…")).ok();
+    if !folders.is_empty() || !added_images.is_empty() {
+        sources.append(&PredefinedMenuItem::separator()).ok();
+    }
+    for (i, f) in folders.iter().enumerate() {
+        sources
+            .append(&item(&format!("rmfolder_{i}"), &format!("Remove folder: {}", shorten_path(f))))
+            .ok();
+    }
+    for (i, p) in added_images.iter().enumerate() {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        sources
+            .append(&item(&format!("rmimage_{i}"), &format!("Remove picture: {name}")))
+            .ok();
+    }
+    menu.append(&sources).ok();
 
     menu.append(&PredefinedMenuItem::separator()).ok();
     menu.append(&item("reveal", "Reveal in file manager")).ok();
@@ -902,20 +1079,53 @@ fn main() -> Result<()> {
         group_defs.push(("default".to_string(), cli.folders.clone()));
     }
 
+    let prefs = Prefs::load();
+
+    // Apply persisted source adjustments (menu-added/removed folders and
+    // individually added pictures) on top of the command-line folders.
     let mut decks = Vec::new();
+    let mut group_names = Vec::new();
     let mut folders_per_group = Vec::new();
-    for (name, folders) in &group_defs {
+    let mut extra_images_per_group = Vec::new();
+    for (name, cli_folders) in &group_defs {
+        let folders = prefs.effective_folders(name, cli_folders);
+        let extras: Vec<PathBuf> = prefs
+            .effective_added_images(name)
+            .into_iter()
+            .filter(|p| p.exists())
+            .collect();
         let mut images = Vec::new();
-        for folder in folders {
+        for folder in &folders {
             images.extend(collect_images(folder, cli.recursive));
         }
+        images.extend(extras.iter().cloned());
         images.sort();
         images.dedup();
+        if images.is_empty() && folders != *cli_folders {
+            // Persisted removals emptied the pool — fall back to the
+            // command-line folders rather than refusing to start.
+            eprintln!("screenshow: group {name:?}: saved source adjustments left no images; ignoring them");
+            let mut images2 = Vec::new();
+            for folder in cli_folders {
+                images2.extend(collect_images(folder, cli.recursive));
+            }
+            images2.sort();
+            images2.dedup();
+            if !images2.is_empty() {
+                group_names.push(name.clone());
+                folders_per_group.push(cli_folders.clone());
+                extra_images_per_group.push(Vec::new());
+                decks.push(Deck::new(images2, !cli.no_shuffle));
+                continue;
+            }
+        }
         if images.is_empty() {
             anyhow::bail!("group {name:?}: no images found in {folders:?}");
         }
         eprintln!("screenshow: group {name:?}: {} images", images.len());
-        folders_per_group.push(folders.clone());
+        group_names.push(name.clone());
+        folders_per_group.push(folders);
+        extra_images_per_group.push(extras);
         decks.push(Deck::new(images, !cli.no_shuffle));
     }
 
@@ -931,7 +1141,6 @@ fn main() -> Result<()> {
             .ok();
     }
 
-    let prefs = Prefs::load();
     if !prefs.blacklisted.is_empty() {
         eprintln!(
             "screenshow: loaded prefs: {} weighted, {} blacklisted",
@@ -945,7 +1154,9 @@ fn main() -> Result<()> {
 
     let mut app = App {
         cli,
+        group_names,
         folders_per_group,
+        extra_images_per_group,
         groups: decks,
         screens: Vec::new(),
         prefs,
@@ -1072,7 +1283,13 @@ impl ApplicationHandler for App {
                     return;
                 };
                 app.menu_window = Some(id);
-                let menu = build_menu(app.screens[idx].paused, app.screens[idx].fit);
+                let group = app.screens[idx].group;
+                let menu = build_menu(
+                    app.screens[idx].paused,
+                    app.screens[idx].fit,
+                    &app.folders_per_group[group],
+                    &app.extra_images_per_group[group],
+                );
                 let (x, y) = app.screens[idx].cursor;
                 popup_menu(&menu, app.screens[idx].window.as_ref(), x, y);
             }
@@ -1237,6 +1454,45 @@ fn handle_menu_event(app: &mut App, event_loop: &ActiveEventLoop, id: &str) {
                 _ => FitMode::Letterbox,
             };
             app.rerender(idx);
+        }
+        "src_add_folder" => {
+            let group = app.screens[idx].group;
+            if let Some(paths) = rfd::FileDialog::new()
+                .set_title("screenshow — add folders to this screen's pool")
+                .pick_folders()
+            {
+                if !paths.is_empty() {
+                    app.source_add_folders(group, paths);
+                }
+            }
+        }
+        "src_add_images" => {
+            let group = app.screens[idx].group;
+            if let Some(paths) = rfd::FileDialog::new()
+                .set_title("screenshow — add individual pictures")
+                .add_filter("images", &IMAGE_EXTS)
+                .pick_files()
+            {
+                if !paths.is_empty() {
+                    app.source_add_images(group, paths);
+                }
+            }
+        }
+        s if s.starts_with("rmfolder_") => {
+            if let Ok(i) = s.trim_start_matches("rmfolder_").parse::<usize>() {
+                let group = app.screens[idx].group;
+                if let Some(folder) = app.folders_per_group[group].get(i).cloned() {
+                    app.source_remove_folder(group, &folder);
+                }
+            }
+        }
+        s if s.starts_with("rmimage_") => {
+            if let Ok(i) = s.trim_start_matches("rmimage_").parse::<usize>() {
+                let group = app.screens[idx].group;
+                if let Some(p) = app.extra_images_per_group[group].get(i).cloned() {
+                    app.source_remove_added_image(group, &p);
+                }
+            }
         }
         "reveal" => {
             if let Some(current) = &app.screens[idx].current {

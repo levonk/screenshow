@@ -1,300 +1,170 @@
 # screenshow
 
-**screenshow turns every connected monitor into a fullscreen photo
-slideshow.** Point it at your picture folders — or just launch it and pick
-folders in the dialog — and each screen gets its own borderless slideshow
-that stays politely in the background: input is never grabbed, other
-windows can always be raised above it, and it restores itself when
-monitors power off and on.
+screenshow turns every connected monitor into a fullscreen photo slideshow.
+Point it at one or more folders of images and it opens a borderless
+fullscreen window on each screen, cycling through your pictures. It is
+designed to run quietly in the background of a machine you keep using:
+the keyboard and mouse are never captured, and other windows can always
+be raised above the slideshow.
 
-## For users: running the slideshow
+Runs on Windows and macOS (Linux partially — see
+[Platform notes](#platform-notes)).
 
-The full user guide — running, controls, context menu, fit modes
-(including people-aware smart crop), aspect-ratio matching, config files,
-and troubleshooting — lives with the app:
+## Getting started
 
-**[apps/active/screenshow/README.md](apps/active/screenshow/README.md)**
+### Running without arguments
 
-Quick version:
+The easiest way to start: launch `screenshow` with no arguments at all.
+A native folder picker opens — select one or more folders of photos and
+the slideshow starts on every monitor.
 
-```bash
-screenshow ~/Pictures/wallpapers -i 5   # or just: screenshow   (folder picker opens)
-```
-
-Right-click any screen for options; `Escape` quits; `Space` skips an image.
-
-## Feature overview
-
-`apps/active/screenshow` is a cross-platform (Windows-first) Rust application.
-
-### Features
-
-- Detects all monitors and opens one fullscreen window per screen
-- Images scaled to fill each screen — upscaling allowed — with black
-  letterbox borders preserving aspect ratio
-- No two screens ever show the same image at the same time
-- Multiple folder groups can be assigned to different screens round-robin
-- Passive input: keyboard and mouse stay usable in other applications
-- `Escape` quits the entire slideshow; `q` closes only the focused screen
-  (freeing that monitor for other use); closing a window also frees its screen
-- `Space` skips to the next image on the focused screen
-- **Right-click context menu** on any screen: next image, pause/resume,
-  per-screen speed (2× faster/slower, presets from 2s to 5min), per-image
-  frequency weights (show more/less often — persisted across runs in
-  `%APPDATA%/screenshow/prefs.json`), "never show again" blacklist
-  (also persisted), fit/fill modes, reveal in file manager, copy image path,
-  rescan folders, minimize/close this screen, quit. Fit modes: letterbox,
-  fill (center-crop), and smart fill — fills the screen but shifts the crop
-  window so detected people stay in frame (face detection runs in a
-  background thread, results cached in `%APPDATA%/screenshow/cache.json`)
-- **Aspect-ratio matching**: in shuffle mode, wide images prefer wide
-  monitors and tall images prefer tall monitors (never a hard rule — a
-  mismatched image is just less likely). Disable with `--no-aspect-match`
-- **Monitor power-cycle recovery**: screens are regular fullscreen windows
-  (never always-on-top, so you can raise other windows above them), but when
-  the monitor set changes — power off/on, reconnect — every screen is
-  re-asserted as borderless fullscreen, raised once in z-order without
-  stealing focus, unminimized, and reconnected monitors get new windows
-- Staggered per-screen timing so screens do not flip in lockstep
-- Supported formats: PNG, JPEG, GIF, BMP, ICO, TIFF, WebP
-  (video and document support planned)
-
-### Usage
-
-See the [user guide](apps/active/screenshow/README.md) for full usage,
-controls, and configuration. Build with `cargo build --release` or
-`nx run screenshow:build`.
-
-### Cross-compiling for Windows from macOS
-
-One-time setup:
+### Command line
 
 ```bash
-brew install rustup mingw-w64
-rustup target add --toolchain <your-toolchain> x86_64-pc-windows-gnu
+# Shared pool of images across all screens, 10s per image (default)
+screenshow ~/Pictures/wallpapers
+
+# Several folders merged into one pool, 5 seconds per image
+screenshow ~/Pictures/nature ~/Pictures/space -i 5
+
+# Different folder groups on different monitors (round-robin)
+screenshow --groups "nature=~/pics/nature" --groups "space=~/pics/space"
+
+# Alphabetical order instead of shuffle
+screenshow ~/Pictures --no-shuffle
+
+# Turn off aspect-ratio matching (see below)
+screenshow ~/Pictures --no-aspect-match
 ```
 
-Build and deploy:
+Non-recursive scanning (top-level folder only): `--recursive=false`.
+
+### Building from source
+
+You need a Rust toolchain ([rustup](https://rustup.rs)). Then:
 
 ```bash
 cd apps/active/screenshow
-export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
-rustup run <your-toolchain> cargo build --release --target x86_64-pc-windows-gnu
-scp target/x86_64-pc-windows-gnu/release/screenshow.exe dtop202311-lan:screenshow.exe
+cargo build --release
+# binary is at target/release/screenshow (.exe on Windows)
 ```
 
-## Quick Start
+## What you see
 
-This is a pnpm-based monorepo powered by Nx for build orchestration, caching, and task running.
+- One fullscreen window per monitor, black letterbox borders when the
+  image doesn't match the screen shape.
+- No two screens ever show the same image at the same time.
+- Screens flip at staggered times, not in lockstep.
+- Upscaling is allowed, so small images still fill the screen.
 
-### Prerequisites
+## Controls
 
-- Node.js 18.0.0 or higher
-- pnpm 8.0.0 or higher
+The slideshow never grabs input — all interaction is optional.
 
-### Installation
+| Input | Effect |
+|-------|--------|
+| `Escape` | Quit the whole slideshow |
+| `q` or closing the window | Close just that screen (freeing the monitor) |
+| `Space` | Skip to the next image on that screen |
+| **Right-click** | Open the context menu |
 
-```bash
-# Install dependencies
-pnpm install
+### Context menu
 
-# Setup git hooks
-pnpm prepare
-```
+Right-clicking any screen offers:
 
-### Development
+- **Next image** / **Pause this screen**
+- **Speed** — 2× faster/slower, or presets from 2 seconds to 5 minutes
+  (per screen)
+- **Frequency of this image** — show it more/less often, or never show
+  it again. Weights and the blacklist are remembered across runs.
+- **Fit mode** — see below
+- **Sources** — add folders or individual pictures to this screen's pool,
+  or remove them again. Changes take effect immediately and are remembered
+  across runs (they layer on top of the command-line folders; to hide one
+  picture that comes from a folder, use *Frequency of this image → Never
+  show again* instead)
+- **Reveal in file manager**, **Copy image path**
+- **Rescan folders** — pick up images added since launch
+- **Minimize this screen**, **Close this screen**, **Quit**
 
-```bash
-# Start all apps in development mode
-pnpm dev
+### Fit modes
 
-# Start specific app
-pnpm nx dev web
-```
+| Mode | Behavior |
+|------|----------|
+| Fit with black borders (default) | Whole image visible, letterboxed |
+| Fill screen (crop) | Scales to cover, center-crops the overflow |
+| Fill, keep people in frame | Like fill, but the crop shifts so detected people are never cut off |
 
-### Building
+Smart fill uses face detection (the SeetaFace engine, running locally in
+a background thread) to find people and slides the crop window — staying
+as close to center as possible — so faces and bodies stay in frame.
+Photos without people get the normal centered crop. Detection is
+frontal-face based, so profile shots may be treated as "no people".
 
-```bash
-# Build all packages and apps
-pnpm build
+## Smart behavior
 
-# Build specific package
-pnpm nx build ui
-```
+### Aspect-ratio matching
 
-### Testing
+In shuffle mode, wide images prefer wide monitors and tall images prefer
+tall ones. It's a strong preference, not a rule — a mismatched image is
+roughly 10× less likely, never excluded — so small image pools still
+work everywhere. Disable with `--no-aspect-match`.
 
-```bash
-# Run all tests
-pnpm test
+### Preferences and cache
 
-# Run unit tests only
-pnpm test:unit
+screenshow writes two files to its config directory
+(`%APPDATA%\screenshow\` on Windows, `~/.config/screenshow/` on macOS/Linux):
 
-# Run integration tests
-pnpm test:integration
+- **`prefs.json`** — your per-image frequency weights and blacklist, plus
+  any folders/pictures you added or removed through the Sources menu.
+  Human-readable; edit or delete it any time (deleting it restores the
+  plain command-line folders).
+- **`cache.json`** — image dimensions and face locations, keyed by file
+  modification time. Face detection costs a moment of background CPU per
+  image; this cache means that cost is paid once per image ever, not
+  once per run. Safe to delete — it just gets rebuilt.
 
-# Run E2E tests
-pnpm test:e2e
+Both are written by the app only; nothing is ever sent anywhere.
+Face detection runs entirely on your machine.
 
-# Generate coverage reports
-pnpm test:coverage
-```
+### Monitor power cycles
 
-### Code Quality
+If a monitor powers off and back on (or is reconnected), screenshow
+notices within a couple of seconds and restores itself: fullscreen
+re-asserted, minimized screens restored, newly connected monitors get
+their own slideshow window. Slideshow windows are never "always on top"
+— you can raise any other window above them at any time.
 
-```bash
-# Lint all packages
-pnpm lint
+## Platform notes
 
-# Fix linting issues
-pnpm lint:fix
+- **Windows**: fully supported. Single self-contained `.exe` — no
+  installer, no dependencies.
+- **macOS**: fully supported.
+- **Linux/BSD**: slideshow works; the right-click context menu is not
+  yet available.
 
-# Type checking
-pnpm typecheck
+## Supported formats
 
-# Format code
-pnpm format
+PNG, JPEG, GIF (first frame), BMP, ICO, TIFF, WebP.
+Video and document support are planned.
 
-# Check formatting
-pnpm format:check
-```
+## Troubleshooting
 
-## Project Structure
+- **The slideshow is in the way of something** — raise your window above
+  it (the slideshow is never always-on-top), minimize that screen from
+  the context menu, or press `q` to close just that screen.
+- **An image you dislike keeps coming back** — right-click → Frequency
+  of this image → Never show again.
+- **New photos aren't appearing** — right-click → Rescan folders.
+- **Smart crop doesn't seem to notice the people** — detection looks for
+  frontal faces of reasonable size; profile shots and tiny faces in
+  large crowds can be missed. The image then gets a normal centered crop.
 
-```
-screenshow/
-├── apps/                    # Applications (Next.js, Express, etc.)
-│   └── web/                # Web application
-│       └── project.json    # Nx project config (build/dev/test/lint targets)
-├── packages/               # Shared packages and utilities
-│   └── ui/                 # UI components
-│       └── project.json    # Nx project config (build/test/lint targets)
-├── nx.json                 # Nx workspace configuration (plugins, caching, target defaults)
-├── pnpm-workspace.yaml     # pnpm workspace configuration
-└── package.json            # Root package configuration
-```
+## For developers
 
-## Technologies
-
-- **Package Manager**: pnpm
-- **Build System**: Nx
-- **Language**: TypeScript
-- **Linting**: ESLint + Prettier
-- **Testing**: Vitest
-- **Git Hooks**: Husky + lint-staged
-- **Version Management**: Changesets
-
-## Adding New Packages
-
-### Adding an Application
-
-```bash
-# Generate a new Next.js app
-pnpm nx g @nx/next:app apps/active/my-app
-
-# Or manually:
-mkdir -p apps/active/my-app
-cd apps/active/my-app
-pnpm init
-# Add a project.json with Nx targets (see apps/active/web/project.json for reference)
-```
-
-### Adding a Shared Package
-
-```bash
-# Generate a new JS library
-pnpm nx g @nx/js:lib packages/active/my-package
-
-# Or manually:
-mkdir -p packages/active/my-package
-cd packages/active/my-package
-pnpm init
-# Add a project.json with Nx targets (see packages/active/ui/project.json for reference)
-```
-
-## Dependency Management
-
-### Adding Dependencies
-
-```bash
-# Add to specific package
-pnpm --filter <package-name> add <dependency>
-
-# Add to all packages
-pnpm -r add <dependency>
-
-# Add dev dependency
-pnpm --filter <package-name> add -D <dependency>
-```
-
-### Internal Dependencies
-
-```bash
-# Add internal package dependency
-pnpm --filter <package-name> add <internal-package>@workspace:*
-```
-
-## Deployment
-
-### Build for Production
-
-```bash
-# Build all packages
-pnpm build
-
-# Build specific app
-pnpm nx build <app-name>
-```
-
-### Version Management
-
-This monorepo uses Changesets for version management:
-
-```bash
-# Add changeset
-pnpm changeset
-
-# Version packages
-pnpm version-packages
-
-# Release packages
-pnpm release
-```
-
-## Testing Strategy
-
-- **Unit Tests**: Fast tests for individual functions and components
-- **Integration Tests**: Tests for package interactions
-- **E2E Tests**: End-to-end application tests
-
-## Available Scripts
-
-| Script | Description |
-|--------|-------------|
-| `pnpm dev` | Start all apps in development mode |
-| `pnpm build` | Build all packages and apps |
-| `pnpm lint` | Lint all packages |
-| `pnpm lint:fix` | Fix linting issues |
-| `pnpm test` | Run all tests |
-| `pnpm test:unit` | Run unit tests only |
-| `pnpm test:integration` | Run integration tests |
-| `pnpm test:e2e` | Run E2E tests |
-| `pnpm test:coverage` | Generate coverage reports |
-| `pnpm typecheck` | Type check all packages |
-| `pnpm format` | Format code |
-| `pnpm format:check` | Check formatting |
-| `pnpm clean` | Clean build artifacts |
-| `pnpm clean:hard` | Clean everything including node_modules |
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Run tests and linting
-5. Submit a pull request
+Building, testing, cross-compiling for Windows, and the monorepo layout
+are documented in [docs/development.md](docs/development.md).
+The application source lives in [`apps/active/screenshow`](apps/active/screenshow).
 
 ## License
 
