@@ -41,7 +41,8 @@ const IMAGE_EXTS: &[&str] = &[
 )]
 struct Cli {
     /// Folders of images forming the shared pool used on every screen.
-    #[arg(required_unless_present = "groups", conflicts_with = "groups")]
+    /// If neither folders nor --groups are given, a folder picker dialog opens.
+    #[arg(conflicts_with = "groups")]
     folders: Vec<PathBuf>,
 
     /// Named folder groups, one per screen in round-robin order.
@@ -205,6 +206,20 @@ impl App {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    // No paths on the command line: open a native folder picker.
+    let cli = if cli.folders.is_empty() && cli.groups.is_empty() {
+        let picked = rfd::FileDialog::new()
+            .set_title("screenshow — choose image folders")
+            .pick_folders()
+            .unwrap_or_default();
+        if picked.is_empty() {
+            anyhow::bail!("no folders selected — exiting");
+        }
+        Cli { folders: picked, ..cli }
+    } else {
+        cli
+    };
 
     // Build image groups: either named groups or a single shared pool.
     let mut group_defs: Vec<(String, Vec<PathBuf>)> = Vec::new();

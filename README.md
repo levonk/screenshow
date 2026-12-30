@@ -34,6 +34,9 @@ screenshow --groups "nature=~/pics/nature" --groups "space=~/pics/space1,~/pics/
 
 # Alphabetical instead of shuffled
 screenshow ~/Pictures --no-shuffle
+
+# No arguments: opens a native folder picker dialog (multi-select)
+screenshow
 ```
 
 Build with `cargo build --release` or `nx run screenshow:build`.
