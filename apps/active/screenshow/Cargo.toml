@@ -11,7 +11,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 clap = { version = "4", features = ["derive"] }
 rand = "0.8"
 anyhow = "1"
-fastrand = "2"
+rfd = "0.15"
 
 [profile.release]
 lto = true
