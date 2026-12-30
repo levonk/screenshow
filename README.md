@@ -23,7 +23,13 @@ that launches a borderless fullscreen slideshow on every connected monitor.
   frequency weights (show more/less often — persisted across runs in
   `%APPDATA%/screenshow/prefs.json`), "never show again" blacklist
   (also persisted), fit/fill modes, reveal in file manager, copy image path,
-  rescan folders, minimize/close this screen, quit
+  rescan folders, minimize/close this screen, quit. Fit modes: letterbox,
+  fill (center-crop), and smart fill — fills the screen but shifts the crop
+  window so detected people stay in frame (face detection runs in a
+  background thread, results cached in `%APPDATA%/screenshow/cache.json`)
+- **Aspect-ratio matching**: in shuffle mode, wide images prefer wide
+  monitors and tall images prefer tall monitors (never a hard rule — a
+  mismatched image is just less likely). Disable with `--no-aspect-match`
 - **Monitor power-cycle recovery**: screens are regular fullscreen windows
   (never always-on-top, so you can raise other windows above them), but when
   the monitor set changes — power off/on, reconnect — every screen is
