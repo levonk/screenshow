@@ -1,11 +1,31 @@
 # screenshow
 
-A pnpm-based monorepo with Nx
+**screenshow turns every connected monitor into a fullscreen photo
+slideshow.** Point it at your picture folders — or just launch it and pick
+folders in the dialog — and each screen gets its own borderless slideshow
+that stays politely in the background: input is never grabbed, other
+windows can always be raised above it, and it restores itself when
+monitors power off and on.
 
-## screenshow — multi-monitor slideshow app
+## For users: running the slideshow
 
-`apps/active/screenshow` is a cross-platform (Windows-first) Rust application
-that launches a borderless fullscreen slideshow on every connected monitor.
+The full user guide — running, controls, context menu, fit modes
+(including people-aware smart crop), aspect-ratio matching, config files,
+and troubleshooting — lives with the app:
+
+**[apps/active/screenshow/README.md](apps/active/screenshow/README.md)**
+
+Quick version:
+
+```bash
+screenshow ~/Pictures/wallpapers -i 5   # or just: screenshow   (folder picker opens)
+```
+
+Right-click any screen for options; `Escape` quits; `Space` skips an image.
+
+## Feature overview
+
+`apps/active/screenshow` is a cross-platform (Windows-first) Rust application.
 
 ### Features
 
@@ -41,23 +61,9 @@ that launches a borderless fullscreen slideshow on every connected monitor.
 
 ### Usage
 
-```bash
-cargo run --release -- <folder> [more folders...] [options]
-
-# Shared pool across all screens, 5-second interval
-screenshow ~/Pictures/wallpapers -i 5
-
-# Separate folder groups per screen (round-robin across monitors)
-screenshow --groups "nature=~/pics/nature" --groups "space=~/pics/space1,~/pics/space2"
-
-# Alphabetical instead of shuffled
-screenshow ~/Pictures --no-shuffle
-
-# No arguments: opens a native folder picker dialog (multi-select)
-screenshow
-```
-
-Build with `cargo build --release` or `nx run screenshow:build`.
+See the [user guide](apps/active/screenshow/README.md) for full usage,
+controls, and configuration. Build with `cargo build --release` or
+`nx run screenshow:build`.
 
 ### Cross-compiling for Windows from macOS
 
