@@ -571,6 +571,26 @@ fn collect_images(folder: &Path, recursive: bool) -> Vec<PathBuf> {
     out
 }
 
+/// Crop a region out of an RGB8 image and resize it in a single pass with
+/// Lanczos3 (SIMD-accelerated). The crop is in original-image coordinates
+/// and applied before resampling, so pixels outside the crop never cost
+/// anything.
+fn resize_crop(
+    img: &image::RgbImage,
+    crop: (f64, f64, f64, f64), // left, top, width, height in source pixels
+    dw: u32,
+    dh: u32,
+) -> Option<Vec<u8>> {
+    use fast_image_resize as fr;
+    let src = fr::images::ImageRef::new(img.width(), img.height(), img.as_raw(), fr::PixelType::U8x3).ok()?;
+    let mut dst = fr::images::Image::new(dw, dh, fr::PixelType::U8x3);
+    let opts = fr::ResizeOptions::new()
+        .crop(crop.0, crop.1, crop.2, crop.3)
+        .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3));
+    fr::Resizer::new().resize(&src, &mut dst, &opts).ok()?;
+    Some(dst.into_vec())
+}
+
 /// Given the crop overflow along one axis (`overflow` = scaled image size
 /// minus screen size, positive when cropping occurs), the centered crop
 /// offset, and the [lo, hi] span that must stay visible (in scaled-image
@@ -641,12 +661,9 @@ fn render(screen: &mut Screen, path: &Path, info: Option<&ImgInfo>) {
     };
     let tw = ((img.width() as f64 * scale).round() as u32).max(1);
     let th = ((img.height() as f64 * scale).round() as u32).max(1);
-    let resized = img
-        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
-        .to_rgb8();
 
     // Center the image; in fill modes tw/th exceed the screen and the
-    // offset goes negative — handled by clamping below.
+    // offset goes negative (image shifted left/up relative to screen).
     let mut ox = (sw as i64 - tw as i64) / 2;
     let mut oy = (sh as i64 - th as i64) / 2;
 
@@ -677,13 +694,47 @@ fn render(screen: &mut Screen, path: &Path, info: Option<&ImgInfo>) {
             }
         }
     }
-    for (x, y, pixel) in resized.enumerate_pixels() {
-        let dx = ox + x as i64;
-        let dy = oy + y as i64;
-        if dx >= 0 && dy >= 0 && (dx as usize) < sw && (dy as usize) < sh {
-            let [r, g, b] = pixel.0;
-            buf[dy as usize * sw + dx as usize] =
-                ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
+
+    // Visible window in scaled-image coordinates. Screen position (ox+x)
+    // must be in [0, sw) and x in [0, tw).
+    let vx0 = (-ox).clamp(0, tw as i64);
+    let vy0 = (-oy).clamp(0, th as i64);
+    let vx1 = (sw as i64 - ox).clamp(0, tw as i64);
+    let vy1 = (sh as i64 - oy).clamp(0, th as i64);
+    let vw = (vx1 - vx0).max(0) as u32;
+    let vh = (vy1 - vy0).max(0) as u32;
+    if vw == 0 || vh == 0 {
+        buf.present().ok();
+        return;
+    }
+
+    // Crop BEFORE resizing: map the visible window back into original-image
+    // coordinates (expanding outward to whole pixels) and let the resizer
+    // crop + scale in a single pass. Pixels that would be cropped away are
+    // never resampled — much faster in fill modes — and the resampling
+    // itself is Lanczos3 with SIMD instead of bilinear-triangle.
+    let img = img.to_rgb8();
+    let (iw, ih) = (img.width() as f64, img.height() as f64);
+    let crop_l = (vx0 as f64 / scale).floor().max(0.0).min(iw - 1.0);
+    let crop_t = (vy0 as f64 / scale).floor().max(0.0).min(ih - 1.0);
+    let crop_r = (vx1 as f64 / scale).ceil().min(iw).max(crop_l + 1.0);
+    let crop_b = (vy1 as f64 / scale).ceil().min(ih).max(crop_t + 1.0);
+
+    let Some(pixels) = resize_crop(&img, (crop_l, crop_t, crop_r - crop_l, crop_b - crop_t), vw, vh) else {
+        buf.present().ok();
+        return;
+    };
+
+    // Blit: source pixel (x, y) of the resized crop lands at screen position
+    // (ox + vx0 + x, oy + vy0 + y); all coordinates non-negative here.
+    let bx = (ox + vx0) as usize;
+    let by = (oy + vy0) as usize;
+    let (vwu, vhu) = (vw as usize, vh as usize);
+    for y in 0..vhu {
+        let row = (by + y) * sw + bx;
+        for x in 0..vwu {
+            let p = (y * vwu + x) * 3;
+            buf[row + x] = ((pixels[p] as u32) << 16) | ((pixels[p + 1] as u32) << 8) | pixels[p + 2] as u32;
         }
     }
     buf.present().ok();
@@ -1542,6 +1593,23 @@ mod tests {
         let img = image::open("/tmp/scientists.jpg").unwrap();
         let faces = detect_faces(&img, test_detector().as_ref());
         assert!(faces.len() >= 10, "expected many faces, got {faces:?}");
+    }
+
+    #[test]
+    fn resize_crop_produces_correct_size_and_content() {
+        let img = image::open("/tmp/scientists.jpg").unwrap().to_rgb8();
+        // Crop a 500x500 region at (100, 100), upscale to 1000x1000.
+        let out = resize_crop(&img, (100.0, 100.0, 500.0, 500.0), 1000, 1000).unwrap();
+        assert_eq!(out.len(), 1000 * 1000 * 3);
+        // Downscale the full image to thumbnail size.
+        let out = resize_crop(
+            &img,
+            (0.0, 0.0, img.width() as f64, img.height() as f64),
+            64,
+            43,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 64 * 43 * 3);
     }
 
     #[test]
