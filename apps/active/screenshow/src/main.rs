@@ -2,9 +2,10 @@
 
 //! screenshow — multi-monitor fullscreen slideshow.
 //!
-//! One borderless fullscreen window per monitor. Images are scaled to fill as
-//! much of the screen as possible (upscaling allowed) with black letterbox
-//! borders. No two screens show the same image at the same time.
+//! One borderless fullscreen window per monitor by default; each screen can
+//! independently become a resizable window. Images are scaled to fill as much
+//! of the screen or window as possible (upscaling allowed), optionally with
+//! black letterbox borders. No two screens show the same image at the same time.
 //!
 //! Input is passive: the app never grabs the keyboard or mouse, so you can
 //! keep using other applications. Escape quits the whole slideshow; `q` (or
@@ -12,8 +13,8 @@
 //!
 //! Right-click any screen for a context menu: next image, pause, per-screen
 //! speed, per-image frequency weights and blacklisting (persisted across
-//! runs), fit/fill modes, reveal in file manager, copy path, minimize/close
-//! the screen, or quit.
+//! runs), fit/fill modes, window sizing and power recovery behavior, reveal
+//! in file manager, copy path, minimize/close the screen, or quit.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -177,7 +178,8 @@ impl Prefs {
     }
 
     fn is_blacklisted(&self, path: &Path) -> bool {
-        self.blacklisted.contains(&path.to_string_lossy().into_owned())
+        self.blacklisted
+            .contains(&path.to_string_lossy().into_owned())
     }
 
     fn source_delta(&mut self, group: &str) -> &mut SourceDelta {
@@ -239,7 +241,10 @@ impl Prefs {
                     out.push(p);
                 }
             }
-            out.retain(|p| !d.removed_folders.contains(&p.to_string_lossy().into_owned()));
+            out.retain(|p| {
+                !d.removed_folders
+                    .contains(&p.to_string_lossy().into_owned())
+            });
         }
         out
     }
@@ -358,19 +363,14 @@ fn detect_faces(img: &image::DynamicImage, detector: &dyn rustface::Detector) ->
 /// Background scan worker: receives batches of paths on `job_rx`, probes
 /// dimensions and detects faces (skipping entries already fresh in the
 /// persisted cache), and sends results back on `result_tx`.
-fn scan_worker(
-    job_rx: mpsc::Receiver<Vec<PathBuf>>,
-    result_tx: mpsc::Sender<(PathBuf, ImgInfo)>,
-) {
+fn scan_worker(job_rx: mpsc::Receiver<Vec<PathBuf>>, result_tx: mpsc::Sender<(PathBuf, ImgInfo)>) {
     static MODEL_BYTES: &[u8] = include_bytes!("../model/seeta_fd_frontal_v1.0.bin");
-    let detector = rustface::read_model(MODEL_BYTES)
-        .ok()
-        .map(|m| {
-            let mut d = rustface::create_detector_with_model(m);
-            d.set_score_thresh(2.0);
-            d.set_min_face_size(24);
-            d
-        });
+    let detector = rustface::read_model(MODEL_BYTES).ok().map(|m| {
+        let mut d = rustface::create_detector_with_model(m);
+        d.set_score_thresh(2.0);
+        d.set_min_face_size(24);
+        d
+    });
     let mut done: HashSet<PathBuf> = HashSet::new();
     let mut cache = load_info_cache();
     while let Ok(paths) = job_rx.recv() {
@@ -393,13 +393,21 @@ fn scan_worker(
             }
             done.insert(path.clone());
             let width_height = image::image_dimensions(&path).ok();
-            let Some((width, height)) = width_height else { continue };
+            let Some((width, height)) = width_height else {
+                continue;
+            };
             // Decode once for face detection; skip absurdly large decodes.
             let faces = match (image::open(&path), &detector) {
                 (Ok(img), Some(d)) => detect_faces(&img, d.as_ref()),
                 _ => Vec::new(),
             };
-            let info = ImgInfo { width, height, faces, mtime, len };
+            let info = ImgInfo {
+                width,
+                height,
+                faces,
+                mtime,
+                len,
+            };
             cache.insert(path.clone(), info.clone());
             if result_tx.send((path, info)).is_err() {
                 return;
@@ -426,7 +434,12 @@ impl Deck {
         if shuffle {
             order.shuffle(&mut rand::thread_rng());
         }
-        Deck { images, order, pos: 0, shuffle }
+        Deck {
+            images,
+            order,
+            pos: 0,
+            shuffle,
+        }
     }
 
     /// Next image that is neither blacklisted nor currently displayed,
@@ -513,6 +526,26 @@ enum FitMode {
     SmartFill,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PowerRecovery {
+    /// Existing behavior: after a display power-cycle every screen becomes
+    /// borderless fullscreen again, even if it had been windowed.
+    RestoreFullscreen,
+    /// Keep the geometry the screen had before the power-cycle. Windowed
+    /// screens are restored to their remembered size and position.
+    KeepLayout,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmptySpaceMode {
+    /// Fill unused letterbox space inside the window with black.
+    BlackBars,
+    /// Avoid unused space by resizing the window to the image's aspect ratio.
+    /// This is deliberately not compositor transparency: the window really is
+    /// only as large as the image, so clicks outside it reach windows behind.
+    RevealBehind,
+}
+
 struct Screen {
     window: Rc<Window>,
     surface: Surface<OwnedDisplayHandle, Rc<Window>>,
@@ -525,6 +558,15 @@ struct Screen {
     cursor: (f64, f64),
     monitor_index: usize,
     minimized_by_user: bool,
+    fullscreen: bool,
+    windowed_size: (u32, u32),
+    windowed_position: Option<(i32, i32)>,
+    stable_windowed_size: (u32, u32),
+    stable_windowed_position: Option<(i32, i32)>,
+    power_recovery: PowerRecovery,
+    empty_space: EmptySpaceMode,
+    pending_windowed_size: Option<(u32, u32)>,
+    geometry_lock_until: Option<Instant>,
 }
 
 struct App {
@@ -582,7 +624,9 @@ fn resize_crop(
     dh: u32,
 ) -> Option<Vec<u8>> {
     use fast_image_resize as fr;
-    let src = fr::images::ImageRef::new(img.width(), img.height(), img.as_raw(), fr::PixelType::U8x3).ok()?;
+    let src =
+        fr::images::ImageRef::new(img.width(), img.height(), img.as_raw(), fr::PixelType::U8x3)
+            .ok()?;
     let mut dst = fr::images::Image::new(dw, dh, fr::PixelType::U8x3);
     let opts = fr::ResizeOptions::new()
         .crop(crop.0, crop.1, crop.2, crop.3)
@@ -622,12 +666,157 @@ fn smart_offset(screen_len: i64, scaled_len: i64, need_lo: i64, need_hi: i64) ->
     off.clamp(screen_len - scaled_len, 0)
 }
 
+fn clamp_dimension(value: f64, upper: u32) -> u32 {
+    (value.round() as u32).clamp(1, upper.max(1))
+}
+
+/// Largest rectangle with the image's aspect ratio that fits inside
+/// `(max_w, max_h)`. Upscaling is allowed, matching letterbox rendering.
+fn fit_within(img_w: u32, img_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if img_w == 0 || img_h == 0 || max_w == 0 || max_h == 0 {
+        return (max_w.max(1), max_h.max(1));
+    }
+    let scale = (max_w as f64 / img_w as f64).min(max_h as f64 / img_h as f64);
+    (
+        clamp_dimension(img_w as f64 * scale, max_w),
+        clamp_dimension(img_h as f64 * scale, max_h),
+    )
+}
+
+fn default_windowed_size(monitor: &winit::monitor::MonitorHandle) -> (u32, u32) {
+    let size = monitor.size();
+    (
+        ((size.width as f64 * 0.75).round() as u32).clamp(320, size.width.max(320)),
+        ((size.height as f64 * 0.75).round() as u32).clamp(240, size.height.max(240)),
+    )
+}
+
+fn centered_window_position(
+    monitor: &winit::monitor::MonitorHandle,
+    size: (u32, u32),
+) -> (i32, i32) {
+    let monitor_pos = monitor.position();
+    let monitor_size = monitor.size();
+    (
+        monitor_pos.x + (monitor_size.width as i32 - size.0 as i32) / 2,
+        monitor_pos.y + (monitor_size.height as i32 - size.1 as i32) / 2,
+    )
+}
+
+fn apply_windowed_geometry(screen: &mut Screen, size: (u32, u32), position: Option<(i32, i32)>) {
+    screen.fullscreen = false;
+    screen.window.set_fullscreen(None);
+    screen.window.set_decorations(true);
+    screen.window.set_resizable(true);
+    screen.pending_windowed_size = Some(size);
+    screen.geometry_lock_until = Some(Instant::now() + Duration::from_millis(700));
+    let _ = screen
+        .window
+        .request_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1));
+    if let Some((x, y)) = position {
+        screen
+            .window
+            .set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+    }
+}
+
+fn set_screen_fullscreen(screen: &mut Screen, monitor: Option<winit::monitor::MonitorHandle>) {
+    screen
+        .window
+        .set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+    screen.fullscreen = true;
+    screen.pending_windowed_size = None;
+    screen.geometry_lock_until = Some(Instant::now() + Duration::from_millis(700));
+}
+
+fn choose_windowed_size(monitor: &winit::monitor::MonitorHandle, percent: u32) -> (u32, u32) {
+    let size = monitor.size();
+    (
+        ((size.width as f64 * percent as f64 / 100.0).round() as u32)
+            .clamp(320, size.width.max(320)),
+        ((size.height as f64 * percent as f64 / 100.0).round() as u32)
+            .clamp(240, size.height.max(240)),
+    )
+}
+
+fn monitor_for_screen<'a>(
+    monitors: &'a [winit::monitor::MonitorHandle],
+    screen: &Screen,
+) -> Option<&'a winit::monitor::MonitorHandle> {
+    monitors
+        .get(screen.monitor_index)
+        .or_else(|| monitors.first())
+}
+
+/// Resize a windowed screen so its inner area matches the image aspect ratio.
+/// The user's chosen dimensions act as a bounding box. No transparency or
+/// hit-test trickery is involved: the window itself ends where the image ends.
+/// Returns true when a resize request is in flight and rendering should wait
+/// for the resulting `Resized` event instead of drawing twice.
+fn fit_window_to_image(screen: &mut Screen, img_w: u32, img_h: u32) -> bool {
+    if screen.fullscreen
+        || screen.fit != FitMode::Letterbox
+        || screen.empty_space != EmptySpaceMode::RevealBehind
+    {
+        return false;
+    }
+    let (max_w, max_h) = screen.windowed_size;
+    let target = fit_within(img_w, img_h, max_w, max_h);
+    let current = screen.window.inner_size();
+    if current.width.abs_diff(target.0) <= 1 && current.height.abs_diff(target.1) <= 1 {
+        return false;
+    }
+
+    let old_inner = screen.window.inner_size();
+    let old_outer = screen.window.outer_size();
+    let old_pos = screen.window.outer_position().ok();
+    screen.pending_windowed_size = Some(target);
+    screen.geometry_lock_until = Some(Instant::now() + Duration::from_millis(350));
+    let applied = screen
+        .window
+        .request_inner_size(winit::dpi::PhysicalSize::new(target.0, target.1));
+
+    // Keep the window centered where it was while it changes aspect ratio.
+    if let Some(pos) = old_pos {
+        let frame_w = old_outer.width as i32 - old_inner.width as i32;
+        let frame_h = old_outer.height as i32 - old_inner.height as i32;
+        let center_x = pos.x + old_outer.width as i32 / 2;
+        let center_y = pos.y + old_outer.height as i32 / 2;
+        let new_outer_w = target.0 as i32 + frame_w;
+        let new_outer_h = target.1 as i32 + frame_h;
+        screen
+            .window
+            .set_outer_position(winit::dpi::PhysicalPosition::new(
+                center_x - new_outer_w / 2,
+                center_y - new_outer_h / 2,
+            ));
+    }
+
+    // `None` means the display server will deliver the real size in a later
+    // Resized event. `Some` means the size was applied (or refused) now, so
+    // rendering can continue without relying on another event.
+    if applied.is_some() {
+        screen.pending_windowed_size = None;
+    }
+    applied.is_none()
+}
+
 /// Render `path` into the surface buffer. Letterbox scales-to-fit
 /// (upscaling allowed) with black borders; Fill scales-to-cover and
 /// center-crops the overflow; SmartFill scales-to-cover but shifts the crop
 /// window so detected faces (expanded to approximate whole people) stay
 /// visible — falling back to centered crop when no faces are known.
 fn render(screen: &mut Screen, path: &Path, info: Option<&ImgInfo>) {
+    if !screen.fullscreen
+        && screen.fit == FitMode::Letterbox
+        && screen.empty_space == EmptySpaceMode::RevealBehind
+    {
+        if let Ok((img_w, img_h)) = image::image_dimensions(path) {
+            if fit_window_to_image(screen, img_w, img_h) {
+                return;
+            }
+        }
+    }
     let size = screen.window.inner_size();
     let (w, h) = match (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
         (Some(w), Some(h)) => (w, h),
@@ -655,7 +844,13 @@ fn render(screen: &mut Screen, path: &Path, info: Option<&ImgInfo>) {
 
     let ratio_w = sw as f64 / img.width() as f64;
     let ratio_h = sh as f64 / img.height() as f64;
+    let aspect_delta = (ratio_w / ratio_h - 1.0).abs();
+    let hugging_image = !screen.fullscreen
+        && screen.fit == FitMode::Letterbox
+        && screen.empty_space == EmptySpaceMode::RevealBehind
+        && aspect_delta < 0.01;
     let scale = match screen.fit {
+        FitMode::Letterbox if hugging_image => ratio_w.max(ratio_h),
         FitMode::Letterbox => ratio_w.min(ratio_h),
         FitMode::Fill | FitMode::SmartFill => ratio_w.max(ratio_h),
     };
@@ -720,7 +915,12 @@ fn render(screen: &mut Screen, path: &Path, info: Option<&ImgInfo>) {
     let crop_r = (vx1 as f64 / scale).ceil().min(iw).max(crop_l + 1.0);
     let crop_b = (vy1 as f64 / scale).ceil().min(ih).max(crop_t + 1.0);
 
-    let Some(pixels) = resize_crop(&img, (crop_l, crop_t, crop_r - crop_l, crop_b - crop_t), vw, vh) else {
+    let Some(pixels) = resize_crop(
+        &img,
+        (crop_l, crop_t, crop_r - crop_l, crop_b - crop_t),
+        vw,
+        vh,
+    ) else {
         buf.present().ok();
         return;
     };
@@ -734,7 +934,8 @@ fn render(screen: &mut Screen, path: &Path, info: Option<&ImgInfo>) {
         let row = (by + y) * sw + bx;
         for x in 0..vwu {
             let p = (y * vwu + x) * 3;
-            buf[row + x] = ((pixels[p] as u32) << 16) | ((pixels[p + 1] as u32) << 8) | pixels[p + 2] as u32;
+            buf[row + x] =
+                ((pixels[p] as u32) << 16) | ((pixels[p + 1] as u32) << 8) | pixels[p + 2] as u32;
         }
     }
     buf.present().ok();
@@ -742,7 +943,10 @@ fn render(screen: &mut Screen, path: &Path, info: Option<&ImgInfo>) {
 
 impl App {
     fn in_use(&self) -> HashSet<PathBuf> {
-        self.screens.iter().filter_map(|s| s.current.clone()).collect()
+        self.screens
+            .iter()
+            .filter_map(|s| s.current.clone())
+            .collect()
     }
 
     fn advance(&mut self, idx: usize) {
@@ -776,13 +980,24 @@ impl App {
             for folder in folders {
                 images.extend(collect_images(folder, self.cli.recursive));
             }
-            images.extend(extras.get(gi).cloned().unwrap_or_default().iter().filter(|p| p.exists()).cloned());
+            images.extend(
+                extras
+                    .get(gi)
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|p| p.exists())
+                    .cloned(),
+            );
             images.sort();
             images.dedup();
             if !images.is_empty() {
                 self.scan_tx.send(images.clone()).ok();
                 self.groups[gi] = Deck::new(images, !self.cli.no_shuffle);
-                eprintln!("screenshow: rescanned group {gi}: {} images", self.groups[gi].images.len());
+                eprintln!(
+                    "screenshow: rescanned group {gi}: {} images",
+                    self.groups[gi].images.len()
+                );
             } else {
                 self.groups[gi] = Deck::new(images, !self.cli.no_shuffle);
                 eprintln!("screenshow: group {gi} has no images");
@@ -799,7 +1014,10 @@ impl App {
             }
             self.prefs.add_folder(&name, p);
         }
-        eprintln!("screenshow: added {} folder(s) to group {name:?}", paths.len());
+        eprintln!(
+            "screenshow: added {} folder(s) to group {name:?}",
+            paths.len()
+        );
         self.rescan();
     }
 
@@ -811,11 +1029,17 @@ impl App {
             .prefs
             .sources
             .get(&name)
-            .map(|d| d.added_folders.contains(&folder.to_string_lossy().into_owned()))
+            .map(|d| {
+                d.added_folders
+                    .contains(&folder.to_string_lossy().into_owned())
+            })
             .unwrap_or(false);
         self.folders_per_group[group].retain(|f| f != folder);
         self.prefs.remove_folder(&name, folder, was_added);
-        eprintln!("screenshow: removed folder {} from group {name:?}", folder.display());
+        eprintln!(
+            "screenshow: removed folder {} from group {name:?}",
+            folder.display()
+        );
         self.rescan();
     }
 
@@ -828,7 +1052,10 @@ impl App {
             }
         }
         self.prefs.add_images(&name, &paths);
-        eprintln!("screenshow: added {} picture(s) to group {name:?}", paths.len());
+        eprintln!(
+            "screenshow: added {} picture(s) to group {name:?}",
+            paths.len()
+        );
         self.rescan();
     }
 
@@ -837,7 +1064,10 @@ impl App {
         let name = self.group_names[group].clone();
         self.extra_images_per_group[group].retain(|p| p != path);
         self.prefs.remove_added_image(&name, path);
-        eprintln!("screenshow: removed picture {} from group {name:?}", path.display());
+        eprintln!(
+            "screenshow: removed picture {} from group {name:?}",
+            path.display()
+        );
         self.rescan();
     }
 }
@@ -860,14 +1090,26 @@ fn shorten_path(path: &Path) -> String {
     }
 }
 
-fn build_menu(paused: bool, fit: FitMode, folders: &[PathBuf], added_images: &[PathBuf]) -> muda::Menu {
+fn build_menu(
+    paused: bool,
+    fit: FitMode,
+    fullscreen: bool,
+    power_recovery: PowerRecovery,
+    empty_space: EmptySpaceMode,
+    folders: &[PathBuf],
+    added_images: &[PathBuf],
+) -> muda::Menu {
     let menu = muda::Menu::new();
     let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
 
     menu.append(&item("next", "Next image")).ok();
     menu.append(&item(
         "pause",
-        if paused { "Resume this screen" } else { "Pause this screen" },
+        if paused {
+            "Resume this screen"
+        } else {
+            "Pause this screen"
+        },
     ))
     .ok();
     menu.append(&PredefinedMenuItem::separator()).ok();
@@ -898,31 +1140,120 @@ fn build_menu(paused: bool, fit: FitMode, folders: &[PathBuf], added_images: &[P
     freq.append(&item("freq_down", "Show less often (÷2)")).ok();
     freq.append(&item("freq_reset", "Reset frequency")).ok();
     freq.append(&PredefinedMenuItem::separator()).ok();
-    freq.append(&item("freq_exclude", "Never show again (remembered)")).ok();
+    freq.append(&item("freq_exclude", "Never show again (remembered)"))
+        .ok();
     menu.append(&freq).ok();
 
     let fitmenu = Submenu::new("Fit mode", true);
     let check = |m: FitMode| if fit == m { " ✓" } else { "" };
-    fitmenu.append(&item("fit_letterbox", &format!("Fit with black borders{}", check(FitMode::Letterbox)))).ok();
-    fitmenu.append(&item("fit_fill", &format!("Fill screen (crop){}", check(FitMode::Fill)))).ok();
-    fitmenu.append(&item("fit_smart", &format!("Fill, keep people in frame{}", check(FitMode::SmartFill)))).ok();
+    fitmenu
+        .append(&item(
+            "fit_letterbox",
+            &format!("Fit with black borders{}", check(FitMode::Letterbox)),
+        ))
+        .ok();
+    fitmenu
+        .append(&item(
+            "fit_fill",
+            &format!("Fill screen (crop){}", check(FitMode::Fill)),
+        ))
+        .ok();
+    fitmenu
+        .append(&item(
+            "fit_smart",
+            &format!("Fill, keep people in frame{}", check(FitMode::SmartFill)),
+        ))
+        .ok();
     menu.append(&fitmenu).ok();
+
+    let windowmenu = Submenu::new("Window size", true);
+    windowmenu
+        .append(&item(
+            "window_fullscreen",
+            if fullscreen {
+                "Fullscreen ✓"
+            } else {
+                "Fullscreen"
+            },
+        ))
+        .ok();
+    for pct in [90, 75, 50, 33] {
+        windowmenu
+            .append(&item(
+                &format!("window_p{pct}"),
+                &format!("Windowed — {pct}% of screen"),
+            ))
+            .ok();
+    }
+    menu.append(&windowmenu).ok();
+
+    let powermenu = Submenu::new("After display power-save", true);
+    let power_check = |m: PowerRecovery| if power_recovery == m { " ✓" } else { "" };
+    powermenu
+        .append(&item(
+            "power_fullscreen",
+            &format!(
+                "Return to fullscreen{}",
+                power_check(PowerRecovery::RestoreFullscreen)
+            ),
+        ))
+        .ok();
+    powermenu
+        .append(&item(
+            "power_keep",
+            &format!(
+                "Keep window size and position{}",
+                power_check(PowerRecovery::KeepLayout)
+            ),
+        ))
+        .ok();
+    menu.append(&powermenu).ok();
+
+    let backdrop = Submenu::new("Empty space", true);
+    let backdrop_check = |m: EmptySpaceMode| if empty_space == m { " ✓" } else { "" };
+    backdrop
+        .append(&item(
+            "empty_black",
+            &format!("Black bars{}", backdrop_check(EmptySpaceMode::BlackBars)),
+        ))
+        .ok();
+    backdrop
+        .append(&item(
+            "empty_reveal",
+            &format!(
+                "No bars — shrink window to image{}",
+                backdrop_check(EmptySpaceMode::RevealBehind)
+            ),
+        ))
+        .ok();
+    menu.append(&backdrop).ok();
 
     let sources = Submenu::new("Sources", true);
     sources.append(&item("src_add_folder", "Add folder…")).ok();
-    sources.append(&item("src_add_images", "Add individual pictures…")).ok();
+    sources
+        .append(&item("src_add_images", "Add individual pictures…"))
+        .ok();
     if !folders.is_empty() || !added_images.is_empty() {
         sources.append(&PredefinedMenuItem::separator()).ok();
     }
     for (i, f) in folders.iter().enumerate() {
         sources
-            .append(&item(&format!("rmfolder_{i}"), &format!("Remove folder: {}", shorten_path(f))))
+            .append(&item(
+                &format!("rmfolder_{i}"),
+                &format!("Remove folder: {}", shorten_path(f)),
+            ))
             .ok();
     }
     for (i, p) in added_images.iter().enumerate() {
-        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         sources
-            .append(&item(&format!("rmimage_{i}"), &format!("Remove picture: {name}")))
+            .append(&item(
+                &format!("rmimage_{i}"),
+                &format!("Remove picture: {name}"),
+            ))
             .ok();
     }
     menu.append(&sources).ok();
@@ -930,7 +1261,8 @@ fn build_menu(paused: bool, fit: FitMode, folders: &[PathBuf], added_images: &[P
     menu.append(&PredefinedMenuItem::separator()).ok();
     menu.append(&item("reveal", "Reveal in file manager")).ok();
     menu.append(&item("copy_path", "Copy image path")).ok();
-    menu.append(&item("rescan", "Rescan folders for new images")).ok();
+    menu.append(&item("rescan", "Rescan folders for new images"))
+        .ok();
     menu.append(&PredefinedMenuItem::separator()).ok();
     menu.append(&item("minimize", "Minimize this screen")).ok();
     menu.append(&item("close_screen", "Close this screen")).ok();
@@ -955,7 +1287,10 @@ fn popup_menu(menu: &muda::Menu, window: &Window, x: f64, y: f64) {
     #[cfg(target_os = "macos")]
     if let Ok(RawWindowHandle::AppKit(h)) = raw {
         unsafe {
-            menu.show_context_menu_for_nsview(h.ns_view.as_ptr() as *const std::ffi::c_void, Some(pos));
+            menu.show_context_menu_for_nsview(
+                h.ns_view.as_ptr() as *const std::ffi::c_void,
+                Some(pos),
+            );
         }
         return;
     }
@@ -974,12 +1309,19 @@ fn reveal_in_file_manager(path: &Path) {
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg("-R").arg(path).spawn().ok();
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .ok();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(parent) = path.parent() {
-            std::process::Command::new("xdg-open").arg(parent).spawn().ok();
+            std::process::Command::new("xdg-open")
+                .arg(parent)
+                .spawn()
+                .ok();
         }
     }
 }
@@ -1014,12 +1356,34 @@ fn monitor_signature(monitors: &[winit::monitor::MonitorHandle]) -> Vec<String> 
 /// Re-assert borderless fullscreen for every screen after the monitor
 /// set changes (power-cycle, reconnect), restore minimized screens, create
 /// windows for monitors that have no screen, and re-render everything.
-fn recover_screens(app: &mut App, event_loop: &ActiveEventLoop, monitors: &[winit::monitor::MonitorHandle]) {
-    eprintln!("screenshow: monitor set changed — restoring {} screen(s)", app.screens.len());
+fn recover_screens(
+    app: &mut App,
+    event_loop: &ActiveEventLoop,
+    monitors: &[winit::monitor::MonitorHandle],
+) {
+    eprintln!(
+        "screenshow: monitor set changed — restoring {} screen(s)",
+        app.screens.len()
+    );
     for idx in 0..app.screens.len() {
         let s = &mut app.screens[idx];
-        let target = monitors.get(s.monitor_index).cloned().or_else(|| monitors.first().cloned());
-        s.window.set_fullscreen(Some(Fullscreen::Borderless(target)));
+        let target = monitors
+            .get(s.monitor_index)
+            .cloned()
+            .or_else(|| monitors.first().cloned());
+        if s.power_recovery == PowerRecovery::RestoreFullscreen || s.fullscreen {
+            set_screen_fullscreen(s, target);
+        } else {
+            let position = s.stable_windowed_position.or_else(|| {
+                target
+                    .as_ref()
+                    .map(|m| centered_window_position(m, s.stable_windowed_size))
+            });
+            let size = s.stable_windowed_size;
+            s.windowed_size = size;
+            s.windowed_position = position;
+            apply_windowed_geometry(s, size, position);
+        }
         if s.minimized_by_user {
             // A power-cycle restore is explicit enough to undo a minimize.
             s.window.set_minimized(false);
@@ -1039,8 +1403,7 @@ fn recover_screens(app: &mut App, event_loop: &ActiveEventLoop, monitors: &[wini
             Err(_) => return,
         };
         let n_groups = app.groups.len();
-        for i in app.screens.len()..monitors.len() {
-            let monitor = &monitors[i];
+        for (i, monitor) in monitors.iter().enumerate().skip(app.screens.len()) {
             let attrs = Window::default_attributes()
                 .with_title(format!(
                     "screenshow — {}",
@@ -1050,7 +1413,7 @@ fn recover_screens(app: &mut App, event_loop: &ActiveEventLoop, monitors: &[wini
             if let Ok(window) = event_loop.create_window(attrs) {
                 let window = Rc::new(window);
                 if let Ok(surface) = Surface::new(&context, window.clone()) {
-                            eprintln!("screenshow: created window for reconnected monitor {i}");
+                    eprintln!("screenshow: created window for reconnected monitor {i}");
                     app.screens.push(Screen {
                         window,
                         surface,
@@ -1063,6 +1426,15 @@ fn recover_screens(app: &mut App, event_loop: &ActiveEventLoop, monitors: &[wini
                         cursor: (0.0, 0.0),
                         monitor_index: i,
                         minimized_by_user: false,
+                        fullscreen: true,
+                        windowed_size: default_windowed_size(monitor),
+                        windowed_position: None,
+                        stable_windowed_size: default_windowed_size(monitor),
+                        stable_windowed_position: None,
+                        power_recovery: PowerRecovery::RestoreFullscreen,
+                        empty_space: EmptySpaceMode::BlackBars,
+                        pending_windowed_size: None,
+                        geometry_lock_until: None,
                     });
                 }
             }
@@ -1076,11 +1448,11 @@ fn recover_screens(app: &mut App, event_loop: &ActiveEventLoop, monitors: &[wini
 /// after a monitor power-cycle restore, when Windows reshuffles the stack.
 #[cfg(target_os = "windows")]
 fn raise_window_once(window: &Window) {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
         unsafe {
             SetWindowPos(
@@ -1111,7 +1483,10 @@ fn main() -> Result<()> {
         if picked.is_empty() {
             anyhow::bail!("no folders selected — exiting");
         }
-        Cli { folders: picked, ..cli }
+        Cli {
+            folders: picked,
+            ..cli
+        }
     } else {
         cli
     };
@@ -1120,9 +1495,9 @@ fn main() -> Result<()> {
     let mut group_defs: Vec<(String, Vec<PathBuf>)> = Vec::new();
     if !cli.groups.is_empty() {
         for spec in &cli.groups {
-            let (name, paths) = spec
-                .split_once('=')
-                .with_context(|| format!("invalid --groups spec {spec:?} (expected NAME=PATH[,PATH...])"))?;
+            let (name, paths) = spec.split_once('=').with_context(|| {
+                format!("invalid --groups spec {spec:?} (expected NAME=PATH[,PATH...])")
+            })?;
             let folders: Vec<PathBuf> = paths.split(',').map(PathBuf::from).collect();
             group_defs.push((name.to_string(), folders));
         }
@@ -1233,7 +1608,8 @@ impl ApplicationHandler for App {
         }
         app.initialized = true;
 
-        let context = SoftContext::new(event_loop.owned_display_handle()).expect("softbuffer context");
+        let context =
+            SoftContext::new(event_loop.owned_display_handle()).expect("softbuffer context");
         let monitors: Vec<_> = event_loop.available_monitors().collect();
         if monitors.is_empty() {
             eprintln!("screenshow: no monitors found");
@@ -1278,6 +1654,15 @@ impl ApplicationHandler for App {
                 cursor: (0.0, 0.0),
                 monitor_index: i,
                 minimized_by_user: false,
+                fullscreen: true,
+                windowed_size: default_windowed_size(monitor),
+                windowed_position: None,
+                stable_windowed_size: default_windowed_size(monitor),
+                stable_windowed_position: None,
+                power_recovery: PowerRecovery::RestoreFullscreen,
+                empty_space: EmptySpaceMode::BlackBars,
+                pending_windowed_size: None,
+                geometry_lock_until: None,
             });
         }
         app.monitor_sig = monitor_signature(&monitors);
@@ -1309,7 +1694,8 @@ impl ApplicationHandler for App {
                         if let Some(idx) = app.screens.iter().position(|s| s.window.id() == id) {
                             app.advance(idx);
                             let iv = app.screens[idx].interval;
-                            app.screens[idx].next_switch = Instant::now() + Duration::from_secs_f64(iv);
+                            app.screens[idx].next_switch =
+                                Instant::now() + Duration::from_secs_f64(iv);
                         }
                     }
                     Key::Character(c) if c.eq_ignore_ascii_case("q") => {
@@ -1326,7 +1712,11 @@ impl ApplicationHandler for App {
                     s.cursor = (position.x, position.y);
                 }
             }
-            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => {
                 if state != ElementState::Pressed {
                     return;
                 }
@@ -1338,14 +1728,40 @@ impl ApplicationHandler for App {
                 let menu = build_menu(
                     app.screens[idx].paused,
                     app.screens[idx].fit,
+                    app.screens[idx].fullscreen,
+                    app.screens[idx].power_recovery,
+                    app.screens[idx].empty_space,
                     &app.folders_per_group[group],
                     &app.extra_images_per_group[group],
                 );
                 let (x, y) = app.screens[idx].cursor;
                 popup_menu(&menu, app.screens[idx].window.as_ref(), x, y);
             }
-            WindowEvent::Resized(_) => {
+            WindowEvent::Moved(position) => {
+                if let Some(s) = app.screens.iter_mut().find(|s| s.window.id() == id) {
+                    if !s.fullscreen {
+                        s.windowed_position = Some((position.x, position.y));
+                    }
+                }
+            }
+            WindowEvent::Resized(size) => {
                 if let Some(idx) = app.screens.iter().position(|s| s.window.id() == id) {
+                    let now = Instant::now();
+                    let s = &mut app.screens[idx];
+                    if !s.fullscreen {
+                        let dimensions = (size.width, size.height);
+                        if s.pending_windowed_size == Some(dimensions) {
+                            s.pending_windowed_size = None;
+                        } else if s
+                            .geometry_lock_until
+                            .map(|until| now >= until)
+                            .unwrap_or(true)
+                        {
+                            // Manual resizes become the bounding box used by the
+                            // aspect-hugging "no bars" mode.
+                            s.windowed_size = dimensions;
+                        }
+                    }
                     app.rerender(idx);
                 }
             }
@@ -1411,6 +1827,27 @@ impl ApplicationHandler for App {
                     app.monitor_sig = sig;
                     recover_screens(app, event_loop, &monitors);
                 }
+            } else {
+                // While the monitor set is stable, checkpoint user-adjusted
+                // geometry. Power-cycle recovery uses this rather than any
+                // transient sizes the OS may have imposed while rearranging
+                // windows onto a remaining display.
+                for screen in &mut app.screens {
+                    // Keep the bookkeeping honest when the user enters or
+                    // leaves fullscreen through the native titlebar control
+                    // rather than the context menu.
+                    if screen
+                        .geometry_lock_until
+                        .map(|until| now >= until)
+                        .unwrap_or(true)
+                    {
+                        screen.fullscreen = screen.window.fullscreen().is_some();
+                    }
+                    if !screen.fullscreen {
+                        screen.stable_windowed_size = screen.windowed_size;
+                        screen.stable_windowed_position = screen.windowed_position;
+                    }
+                }
             }
         }
 
@@ -1428,7 +1865,9 @@ impl ApplicationHandler for App {
 }
 
 fn handle_menu_event(app: &mut App, event_loop: &ActiveEventLoop, id: &str) {
-    let Some(win_id) = app.menu_window else { return };
+    let Some(win_id) = app.menu_window else {
+        return;
+    };
     let Some(idx) = app.screens.iter().position(|s| s.window.id() == win_id) else {
         return;
     };
@@ -1446,7 +1885,11 @@ fn handle_menu_event(app: &mut App, event_loop: &ActiveEventLoop, id: &str) {
                 let iv = app.screens[idx].interval;
                 app.screens[idx].next_switch = Instant::now() + Duration::from_secs_f64(iv);
             }
-            eprintln!("screenshow: screen {} {}", idx, if paused { "paused" } else { "resumed" });
+            eprintln!(
+                "screenshow: screen {} {}",
+                idx,
+                if paused { "paused" } else { "resumed" }
+            );
         }
         "speed_half" | "speed_double" | "speed_reset" => {
             let cur = app.screens[idx].interval;
@@ -1467,7 +1910,9 @@ fn handle_menu_event(app: &mut App, event_loop: &ActiveEventLoop, id: &str) {
             }
         }
         "freq_up" | "freq_down" | "freq_reset" | "freq_exclude" => {
-            let Some(current) = app.screens[idx].current.clone() else { return };
+            let Some(current) = app.screens[idx].current.clone() else {
+                return;
+            };
             match id {
                 "freq_up" => {
                     app.prefs.adjust_weight(&current, 2.0);
@@ -1506,6 +1951,79 @@ fn handle_menu_event(app: &mut App, event_loop: &ActiveEventLoop, id: &str) {
             };
             app.rerender(idx);
         }
+        "window_fullscreen" => {
+            let monitors: Vec<_> = event_loop.available_monitors().collect();
+            let target = monitor_for_screen(&monitors, &app.screens[idx]).cloned();
+            set_screen_fullscreen(&mut app.screens[idx], target);
+            app.rerender(idx);
+        }
+        s if s.starts_with("window_p") => {
+            if let Ok(percent) = s.trim_start_matches("window_p").parse::<u32>() {
+                let monitors: Vec<_> = event_loop.available_monitors().collect();
+                if let Some(monitor) = monitor_for_screen(&monitors, &app.screens[idx]).cloned() {
+                    let size = choose_windowed_size(&monitor, percent);
+                    let position = centered_window_position(&monitor, size);
+                    {
+                        let screen = &mut app.screens[idx];
+                        screen.windowed_size = size;
+                        screen.windowed_position = Some(position);
+                        screen.stable_windowed_size = size;
+                        screen.stable_windowed_position = Some(position);
+                        apply_windowed_geometry(screen, size, Some(position));
+                    }
+                    app.rerender(idx);
+                    eprintln!("screenshow: screen {idx} windowed at {}×{}", size.0, size.1);
+                }
+            }
+        }
+        "power_fullscreen" | "power_keep" => {
+            app.screens[idx].power_recovery = if id == "power_keep" {
+                PowerRecovery::KeepLayout
+            } else {
+                PowerRecovery::RestoreFullscreen
+            };
+        }
+        "empty_black" | "empty_reveal" => {
+            let mode = if id == "empty_reveal" {
+                EmptySpaceMode::RevealBehind
+            } else {
+                EmptySpaceMode::BlackBars
+            };
+            let windowed_geometry =
+                if mode == EmptySpaceMode::RevealBehind && app.screens[idx].fullscreen {
+                    let monitors: Vec<_> = event_loop.available_monitors().collect();
+                    monitor_for_screen(&monitors, &app.screens[idx])
+                        .cloned()
+                        .map(|monitor| {
+                            let size = app.screens[idx].windowed_size;
+                            let position = app.screens[idx]
+                                .windowed_position
+                                .unwrap_or_else(|| centered_window_position(&monitor, size));
+                            (size, position)
+                        })
+                } else {
+                    None
+                };
+            {
+                let screen = &mut app.screens[idx];
+                screen.empty_space = mode;
+                if let Some((size, position)) = windowed_geometry {
+                    // Revealing the desktop only makes sense once the screen is
+                    // windowed, so make that transition instead of leaving the
+                    // option apparently ineffective in fullscreen.
+                    screen.stable_windowed_size = size;
+                    screen.stable_windowed_position = Some(position);
+                    apply_windowed_geometry(screen, size, Some(position));
+                } else if mode == EmptySpaceMode::BlackBars && !screen.fullscreen {
+                    // Restore the user's bounding box after the window had been
+                    // shrunk around one image.
+                    let size = screen.windowed_size;
+                    let position = screen.windowed_position;
+                    apply_windowed_geometry(screen, size, position);
+                }
+            }
+            app.rerender(idx);
+        }
         "src_add_folder" => {
             let group = app.screens[idx].group;
             if let Some(paths) = rfd::FileDialog::new()
@@ -1521,7 +2039,7 @@ fn handle_menu_event(app: &mut App, event_loop: &ActiveEventLoop, id: &str) {
             let group = app.screens[idx].group;
             if let Some(paths) = rfd::FileDialog::new()
                 .set_title("screenshow — add individual pictures")
-                .add_filter("images", &IMAGE_EXTS)
+                .add_filter("images", IMAGE_EXTS)
                 .pick_files()
             {
                 if !paths.is_empty() {
@@ -1582,7 +2100,8 @@ mod tests {
 
     fn test_detector() -> Box<dyn rustface::Detector> {
         static MODEL_BYTES: &[u8] = include_bytes!("../model/seeta_fd_frontal_v1.0.bin");
-        let mut d = rustface::create_detector_with_model(rustface::read_model(MODEL_BYTES).unwrap());
+        let mut d =
+            rustface::create_detector_with_model(rustface::read_model(MODEL_BYTES).unwrap());
         d.set_score_thresh(2.0);
         d.set_min_face_size(24);
         d
@@ -1593,6 +2112,18 @@ mod tests {
         let img = image::open("/tmp/scientists.jpg").unwrap();
         let faces = detect_faces(&img, test_detector().as_ref());
         assert!(faces.len() >= 10, "expected many faces, got {faces:?}");
+    }
+
+    #[test]
+    fn fit_within_preserves_aspect_inside_bounds() {
+        assert_eq!(fit_within(16, 9, 1920, 1080), (1920, 1080));
+
+        let portrait = fit_within(9, 16, 1920, 1080);
+        assert!(portrait.0 <= 1920 && portrait.1 <= 1080);
+        assert_eq!(portrait, (608, 1080));
+
+        // Upscaling is allowed, as in normal letterbox rendering.
+        assert_eq!(fit_within(100, 100, 800, 400), (400, 400));
     }
 
     #[test]
