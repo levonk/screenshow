@@ -51,8 +51,9 @@ cargo build --release
 
 ## What you see
 
-- One fullscreen window per monitor, black letterbox borders when the
-  image doesn't match the screen shape.
+- One fullscreen window per monitor by default, with black letterbox borders
+  when the image doesn't match the screen shape. Any screen can independently
+  be switched to a resizable window.
 - No two screens ever show the same image at the same time.
 - Screens flip at staggered times, not in lockstep.
 - Upscaling is allowed, so small images still fill the screen.
@@ -78,6 +79,14 @@ Right-clicking any screen offers:
 - **Frequency of this image** — show it more/less often, or never show
   it again. Weights and the blacklist are remembered across runs.
 - **Fit mode** — see below
+- **Window size** — fullscreen or windowed at 90%, 75%, 50%, or 33% of the
+  monitor. Windowed screens have normal titlebars and can also be moved and
+  resized freely with the mouse.
+- **After display power-save** — choose whether that screen returns to
+  fullscreen after a monitor power-cycle, or keeps its windowed size and
+  position.
+- **Empty space** — black letterbox bars, or no bars by shrinking the window
+  around the image.
 - **Sources** — add folders or individual pictures to this screen's pool,
   or remove them again. Changes take effect immediately and are remembered
   across runs (they layer on top of the command-line folders; to hide one
@@ -92,7 +101,7 @@ Right-clicking any screen offers:
 | Mode | Behavior |
 |------|----------|
 | Fit with black borders (default) | Whole image visible, letterboxed |
-| Fill screen (crop) | Scales to cover, center-crops the overflow |
+| Fill screen/window (crop) | Scales to cover, center-crops the overflow |
 | Fill, keep people in frame | Like fill, but the crop shifts so detected people are never cut off |
 
 Smart fill uses face detection (the SeetaFace engine, running locally in
@@ -100,6 +109,26 @@ a background thread) to find people and slides the crop window — staying
 as close to center as possible — so faces and bodies stay in frame.
 Photos without people get the normal centered crop. Detection is
 frontal-face based, so profile shots may be treated as "no people".
+
+### Windowed mode and empty space
+
+Window size is controlled independently on each screen. The preset sizes are
+starting points; once windowed, the titlebar and window edges work normally,
+so any size and position can be chosen.
+
+In letterbox mode, **Empty space → No bars — shrink window to image** treats
+your chosen window dimensions as a bounding box and resizes the actual window
+to the largest image-shaped rectangle inside it. Selecting it while fullscreen
+first turns that screen into a window, since a fullscreen window necessarily
+covers everything behind it. The desktop and other windows
+visible around it are genuinely outside the slideshow window — this is not
+transparency — so clicks there go to the window or desktop underneath as usual.
+The image itself still receives right-clicks and keyboard input when focused.
+Fill modes already cover the whole window and therefore have no empty bars.
+
+This geometry work happens only when an image or window size changes. There is
+no transparent compositing layer, global mouse hook, or continuous screen
+capture, so the feature adds no meaningful steady-state CPU or GPU load.
 
 ## Smart behavior
 
@@ -130,10 +159,12 @@ Face detection runs entirely on your machine.
 ### Monitor power cycles
 
 If a monitor powers off and back on (or is reconnected), screenshow
-notices within a couple of seconds and restores itself: fullscreen
-re-asserted, minimized screens restored, newly connected monitors get
-their own slideshow window. Slideshow windows are never "always on top"
-— you can raise any other window above them at any time.
+notices within a couple of seconds and restores itself. By default it
+re-asserts fullscreen, matching the original behavior. The per-screen
+**After display power-save** menu can instead keep the remembered windowed
+size and position. Minimized screens are restored, and newly connected
+monitors get their own slideshow window. Slideshow windows are never
+"always on top" — you can raise any other window above them at any time.
 
 ## Platform notes
 
