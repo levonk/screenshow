@@ -1502,7 +1502,26 @@ fn raise_window_once(window: &Window) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn raise_window_once(window: &Window) {
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSView;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if let Ok(RawWindowHandle::AppKit(h)) = window.window_handle().map(|h| h.as_raw()) {
+        let view = h.ns_view.as_ptr() as *mut NSView;
+        // The raw handle is borrowed, so retain it before asking AppKit for
+        // its owning window. `orderFrontRegardless` raises within the normal
+        // window level without making the window key or activating the app.
+        if let Some(view) = unsafe { Retained::retain(view) } {
+            if let Some(window) = view.window() {
+                window.orderFrontRegardless();
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn raise_window_once(_window: &Window) {}
 
 fn main() -> Result<()> {
