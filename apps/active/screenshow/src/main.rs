@@ -537,6 +537,17 @@ enum PowerRecovery {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum PowerZOrder {
+    /// Leave the recovered window where the desktop already places it. This is
+    /// the default so unrelated windows that were above the slideshow do not
+    /// get buried merely because a monitor powered back on.
+    Maintain,
+    /// Raise the slideshow once after recovery, for users who want the images
+    /// to become visible again even when other windows are covering them.
+    RaiseOnTop,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum EmptySpaceMode {
     /// Fill unused letterbox space inside the window with black.
     BlackBars,
@@ -564,6 +575,7 @@ struct Screen {
     stable_windowed_size: (u32, u32),
     stable_windowed_position: Option<(i32, i32)>,
     power_recovery: PowerRecovery,
+    power_z_order: PowerZOrder,
     empty_space: EmptySpaceMode,
     pending_windowed_size: Option<(u32, u32)>,
     geometry_lock_until: Option<Instant>,
@@ -1091,14 +1103,16 @@ fn shorten_path(path: &Path) -> String {
 }
 
 fn build_menu(
-    paused: bool,
-    fit: FitMode,
-    fullscreen: bool,
-    power_recovery: PowerRecovery,
-    empty_space: EmptySpaceMode,
+    screen: &Screen,
     folders: &[PathBuf],
     added_images: &[PathBuf],
 ) -> muda::Menu {
+    let paused = screen.paused;
+    let fit = screen.fit;
+    let fullscreen = screen.fullscreen;
+    let power_recovery = screen.power_recovery;
+    let power_z_order = screen.power_z_order;
+    let empty_space = screen.empty_space;
     let menu = muda::Menu::new();
     let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
 
@@ -1204,6 +1218,23 @@ fn build_menu(
             &format!(
                 "Keep window size and position{}",
                 power_check(PowerRecovery::KeepLayout)
+            ),
+        ))
+        .ok();
+    powermenu.append(&PredefinedMenuItem::separator()).ok();
+    let z_order_check = |m: PowerZOrder| if power_z_order == m { " ✓" } else { "" };
+    powermenu
+        .append(&item(
+            "power_z_maintain",
+            &format!("Maintain z-order{}", z_order_check(PowerZOrder::Maintain)),
+        ))
+        .ok();
+    powermenu
+        .append(&item(
+            "power_z_top",
+            &format!(
+                "Always reset by coming on top{}",
+                z_order_check(PowerZOrder::RaiseOnTop)
             ),
         ))
         .ok();
@@ -1389,7 +1420,9 @@ fn recover_screens(
             s.window.set_minimized(false);
             s.minimized_by_user = false;
         }
-        raise_window_once(&s.window);
+        if s.power_z_order == PowerZOrder::RaiseOnTop {
+            raise_window_once(&s.window);
+        }
         if let Some(current) = s.current.clone() {
             let ii = app.info.get(&current).cloned();
             render(s, &current, ii.as_ref());
@@ -1432,6 +1465,7 @@ fn recover_screens(
                         stable_windowed_size: default_windowed_size(monitor),
                         stable_windowed_position: None,
                         power_recovery: PowerRecovery::RestoreFullscreen,
+                        power_z_order: PowerZOrder::Maintain,
                         empty_space: EmptySpaceMode::BlackBars,
                         pending_windowed_size: None,
                         geometry_lock_until: None,
@@ -1444,8 +1478,8 @@ fn recover_screens(
 
 /// Raise the window to the top of the z-order exactly once, WITHOUT making
 /// it always-on-top and WITHOUT stealing keyboard focus. Other windows can
-/// still be raised above the slideshow afterwards — this only matters right
-/// after a monitor power-cycle restore, when Windows reshuffles the stack.
+/// still be raised above the slideshow afterwards. This runs only when the
+/// user chooses the come-on-top monitor recovery behavior.
 #[cfg(target_os = "windows")]
 fn raise_window_once(window: &Window) {
     use windows_sys::Win32::Foundation::HWND;
@@ -1660,6 +1694,7 @@ impl ApplicationHandler for App {
                 stable_windowed_size: default_windowed_size(monitor),
                 stable_windowed_position: None,
                 power_recovery: PowerRecovery::RestoreFullscreen,
+                power_z_order: PowerZOrder::Maintain,
                 empty_space: EmptySpaceMode::BlackBars,
                 pending_windowed_size: None,
                 geometry_lock_until: None,
@@ -1726,11 +1761,7 @@ impl ApplicationHandler for App {
                 app.menu_window = Some(id);
                 let group = app.screens[idx].group;
                 let menu = build_menu(
-                    app.screens[idx].paused,
-                    app.screens[idx].fit,
-                    app.screens[idx].fullscreen,
-                    app.screens[idx].power_recovery,
-                    app.screens[idx].empty_space,
+                    &app.screens[idx],
                     &app.folders_per_group[group],
                     &app.extra_images_per_group[group],
                 );
@@ -1981,6 +2012,13 @@ fn handle_menu_event(app: &mut App, event_loop: &ActiveEventLoop, id: &str) {
                 PowerRecovery::KeepLayout
             } else {
                 PowerRecovery::RestoreFullscreen
+            };
+        }
+        "power_z_maintain" | "power_z_top" => {
+            app.screens[idx].power_z_order = if id == "power_z_top" {
+                PowerZOrder::RaiseOnTop
+            } else {
+                PowerZOrder::Maintain
             };
         }
         "empty_black" | "empty_reveal" => {
