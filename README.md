@@ -84,7 +84,8 @@ Right-clicking any screen offers:
   resized freely with the mouse.
 - **After display power-save** — choose whether that screen returns to
   fullscreen after a monitor power-cycle, or keeps its windowed size and
-  position.
+  position. You can also choose whether recovery maintains the desktop's
+  existing z-order (the default) or always raises the slideshow on top once.
 - **Empty space** — black letterbox bars, or no bars by shrinking the window
   around the image.
 - **Sources** — add folders or individual pictures to this screen's pool,
@@ -162,8 +163,13 @@ If a monitor powers off and back on (or is reconnected), screenshow
 notices within a couple of seconds and restores itself. By default it
 re-asserts fullscreen, matching the original behavior. The per-screen
 **After display power-save** menu can instead keep the remembered windowed
-size and position. Minimized screens are restored, and newly connected
-monitors get their own slideshow window. Slideshow windows are never
+size and position. Recovery maintains the desktop's existing z-order by
+default, so windows that were covering the slideshow are not buried when a
+monitor turns back on. The per-screen **After display power-save** menu has
+an **Always reset by coming on top** option for the opposite behavior: it
+raises the slideshow once during recovery, without making it always-on-top.
+Minimized screens are restored, and newly connected monitors get their own
+slideshow window. Even when raised once, slideshow windows are never
 "always on top" — you can raise any other window above them at any time.
 
 ## Platform notes
